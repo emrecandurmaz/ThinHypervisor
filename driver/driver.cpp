@@ -58,7 +58,7 @@ static void SetupVmcs(VCPU_DATA* vcpu) {
     BOOLEAN use_true = ((basic >> 55) & 1) != 0;
 
     UINT32 pin_ctl = AdjustControls(0, use_true ? MSR_IA32_VMX_TRUE_PINBASED : MSR_IA32_VMX_PINBASED_CTLS);
-    UINT32 proc_ctl = AdjustControls(1U << 31, use_true ? MSR_IA32_VMX_TRUE_PROCBASED : MSR_IA32_VMX_PROCBASED_CTLS);
+    UINT32 proc_ctl = AdjustControls((1U << 28) | (1U << 31), use_true ? MSR_IA32_VMX_TRUE_PROCBASED : MSR_IA32_VMX_PROCBASED_CTLS);
     UINT32 proc_ctl2 = AdjustControls((1U << 3) | (1U << 12) | (1U << 20), MSR_IA32_VMX_PROCBASED_CTLS2);
     UINT32 exit_ctl = AdjustControls((1U << 9) | (1U << 15), use_true ? MSR_IA32_VMX_TRUE_EXIT : MSR_IA32_VMX_EXIT_CTLS);
     UINT32 entry_ctl = AdjustControls(1U << 9, use_true ? MSR_IA32_VMX_TRUE_ENTRY : MSR_IA32_VMX_ENTRY_CTLS);
@@ -68,6 +68,8 @@ static void SetupVmcs(VCPU_DATA* vcpu) {
     VmxWrite(SECONDARY_VM_EXEC_CTRL, proc_ctl2);
     VmxWrite(VM_EXIT_CONTROLS, exit_ctl);
     VmxWrite(VM_ENTRY_CONTROLS, entry_ctl);
+    VmxWrite(MSR_BITMAP, vcpu->MsrBitmapPa);
+    VmxWrite(XSS_EXITING_BITMAP, vcpu->XssBitmapPa);
     VmxWrite(VMCS_LINK_POINTER, ~0ULL);
 
     DESCRIPTOR_TABLE_REG gdtr = { 0 }, idtr = { 0 };
@@ -166,17 +168,23 @@ static BOOLEAN VirtualizeCurrentCpu(VCPU_DATA* vcpu) {
 
     vcpu->VmxonVa = MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
     vcpu->VmcsVa = MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
+    vcpu->MsrBitmapVa = MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
+    vcpu->XssBitmapVa = MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
     vcpu->HostStackVa = ExAllocatePool2(POOL_FLAG_NON_PAGED, HOST_STACK_SIZE, 'vHyT');
 
-    if (!vcpu->VmxonVa || !vcpu->VmcsVa || !vcpu->HostStackVa) return FALSE;
+    if (!vcpu->VmxonVa || !vcpu->VmcsVa || !vcpu->MsrBitmapVa || !vcpu->XssBitmapVa || !vcpu->HostStackVa) return FALSE;
 
     RtlZeroMemory(vcpu->VmxonVa, PAGE_SIZE);
     RtlZeroMemory(vcpu->VmcsVa, PAGE_SIZE);
+    RtlZeroMemory(vcpu->MsrBitmapVa, PAGE_SIZE);
+    RtlZeroMemory(vcpu->XssBitmapVa, PAGE_SIZE);
     *(UINT32*)vcpu->VmxonVa = rev_id;
     *(UINT32*)vcpu->VmcsVa = rev_id;
 
     vcpu->VmxonPa = MmGetPhysicalAddress(vcpu->VmxonVa).QuadPart;
     vcpu->VmcsPa = MmGetPhysicalAddress(vcpu->VmcsVa).QuadPart;
+    vcpu->MsrBitmapPa = MmGetPhysicalAddress(vcpu->MsrBitmapVa).QuadPart;
+    vcpu->XssBitmapPa = MmGetPhysicalAddress(vcpu->XssBitmapVa).QuadPart;
 
     UINT64 cr0 = __readcr0();
     cr0 = (cr0 | __readmsr(MSR_IA32_VMX_CR0_FIXED0)) & __readmsr(MSR_IA32_VMX_CR0_FIXED1);
@@ -213,7 +221,7 @@ static void HandleCrAccess(GUEST_REGS* regs) {
     UINT32 reg = (UINT32)((qual >> 8) & 0xF);
     UINT64* gpr = &regs->rax;
 
-    if (access_type == 0) { // MOV to CR
+    if (access_type == 0) {
         UINT64 val = (reg == 4) ? VmxRead(GUEST_RSP) : gpr[reg];
         if (cr_num == 0) {
             UINT64 fixed = (val | __readmsr(MSR_IA32_VMX_CR0_FIXED0)) & __readmsr(MSR_IA32_VMX_CR0_FIXED1);
@@ -228,7 +236,7 @@ static void HandleCrAccess(GUEST_REGS* regs) {
         } else if (cr_num == 8) {
             __writecr8(val);
         }
-    } else if (access_type == 1) { // MOV from CR
+    } else if (access_type == 1) {
         UINT64 val = 0;
         if (cr_num == 0) val = VmxRead(GUEST_CR0);
         else if (cr_num == 3) val = VmxRead(GUEST_CR3);
@@ -237,14 +245,8 @@ static void HandleCrAccess(GUEST_REGS* regs) {
 
         if (reg == 4) VmxWrite(GUEST_RSP, val);
         else gpr[reg] = val;
-    } else if (access_type == 2) { // CLTS
+    } else if (access_type == 2) {
         UINT64 cr0 = VmxRead(GUEST_CR0) & ~(1ULL << 3);
-        VmxWrite(GUEST_CR0, cr0);
-        VmxWrite(CR0_READ_SHADOW, cr0);
-    } else if (access_type == 3) { // LMSW
-        UINT16 msw = (UINT16)((qual >> 16) & 0xFFFF);
-        UINT64 cr0 = (VmxRead(GUEST_CR0) & ~0xFULL) | (msw & 0xFULL);
-        cr0 = (cr0 | __readmsr(MSR_IA32_VMX_CR0_FIXED0)) & __readmsr(MSR_IA32_VMX_CR0_FIXED1);
         VmxWrite(GUEST_CR0, cr0);
         VmxWrite(CR0_READ_SHADOW, cr0);
     }
@@ -279,13 +281,17 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 18 && regs->rax == HV_VMCALL_DEVIRTUALIZE) { // VMCALL
-        regs->rip = rip + len;
-        regs->rsp = VmxRead(GUEST_RSP);
-        regs->rflags = VmxRead(GUEST_RFLAGS);
-        __writemsr(MSR_IA32_FS_BASE, VmxRead(GUEST_FS_BASE));
-        __writemsr(MSR_IA32_GS_BASE, VmxRead(GUEST_GS_BASE));
-        return FALSE;
+    if (reason == 18) { // VMCALL
+        if (regs->rax == HV_VMCALL_DEVIRTUALIZE) {
+            regs->rip = rip + len;
+            regs->rsp = VmxRead(GUEST_RSP);
+            regs->rflags = VmxRead(GUEST_RFLAGS);
+            __writemsr(MSR_IA32_FS_BASE, VmxRead(GUEST_FS_BASE));
+            __writemsr(MSR_IA32_GS_BASE, VmxRead(GUEST_GS_BASE));
+            return FALSE;
+        }
+        VmxWrite(VM_ENTRY_INTR_INFO_FIELD, 0x80000306ULL); // Inject #UD
+        return TRUE;
     }
 
     if (reason == 28) { // MOV CR
@@ -295,7 +301,10 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
     }
 
     if (reason == 31) { // RDMSR
-        UINT64 val = __readmsr((ULONG)regs->rcx);
+        ULONG msr = (ULONG)regs->rcx;
+        UINT64 val = (msr == MSR_IA32_FS_BASE) ? VmxRead(GUEST_FS_BASE)
+                   : (msr == MSR_IA32_GS_BASE) ? VmxRead(GUEST_GS_BASE)
+                   : __readmsr(msr);
         regs->rax = (UINT32)(val & 0xFFFFFFFFULL);
         regs->rdx = (UINT32)(val >> 32);
         VmxWrite(GUEST_RIP, rip + len);
@@ -303,8 +312,11 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
     }
 
     if (reason == 32) { // WRMSR
+        ULONG msr = (ULONG)regs->rcx;
         UINT64 val = ((regs->rdx & 0xFFFFFFFFULL) << 32) | (regs->rax & 0xFFFFFFFFULL);
-        __writemsr((ULONG)regs->rcx, val);
+        if (msr == MSR_IA32_FS_BASE) VmxWrite(GUEST_FS_BASE, val);
+        else if (msr == MSR_IA32_GS_BASE) VmxWrite(GUEST_GS_BASE, val);
+        else __writemsr(msr, val);
         VmxWrite(GUEST_RIP, rip + len);
         return TRUE;
     }
@@ -336,6 +348,8 @@ static void FreeAllVcpus() {
         }
         if (g_Vcpus[i].VmxonVa) MmFreeContiguousMemory(g_Vcpus[i].VmxonVa);
         if (g_Vcpus[i].VmcsVa) MmFreeContiguousMemory(g_Vcpus[i].VmcsVa);
+        if (g_Vcpus[i].MsrBitmapVa) MmFreeContiguousMemory(g_Vcpus[i].MsrBitmapVa);
+        if (g_Vcpus[i].XssBitmapVa) MmFreeContiguousMemory(g_Vcpus[i].XssBitmapVa);
         if (g_Vcpus[i].HostStackVa) ExFreePoolWithTag(g_Vcpus[i].HostStackVa, 'vHyT');
     }
     ExFreePoolWithTag(g_Vcpus, 'vHyT');

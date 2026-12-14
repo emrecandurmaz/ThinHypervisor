@@ -46,11 +46,14 @@ enum VMCS_FIELDS : ULONG {
     HOST_FS_SELECTOR         = 0x0C08,
     HOST_GS_SELECTOR         = 0x0C0A,
     HOST_TR_SELECTOR         = 0x0C0C,
+    MSR_BITMAP               = 0x2004,
+    XSS_EXITING_BITMAP       = 0x202C,
     VMCS_LINK_POINTER        = 0x2800,
     PIN_BASED_VM_EXEC_CTRL   = 0x4000,
     CPU_BASED_VM_EXEC_CTRL   = 0x4002,
     VM_EXIT_CONTROLS         = 0x400C,
     VM_ENTRY_CONTROLS        = 0x4012,
+    VM_ENTRY_INTR_INFO_FIELD = 0x4016,
     SECONDARY_VM_EXEC_CTRL   = 0x401E,
     VM_EXIT_REASON           = 0x4402,
     VM_EXIT_INTR_INFO        = 0x4404,
@@ -131,6 +134,10 @@ struct VCPU_DATA {
     UINT64 VmxonPa;
     PVOID VmcsVa;
     UINT64 VmcsPa;
+    PVOID MsrBitmapVa;
+    UINT64 MsrBitmapPa;
+    PVOID XssBitmapVa;
+    UINT64 XssBitmapPa;
     PVOID HostStackVa;
     BOOLEAN Virtualized;
 };
