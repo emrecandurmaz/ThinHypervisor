@@ -1,0 +1,8 @@
+build/
+packages/
+*.user
+*.suo
+*.pdb
+*.sys
+*.cer
+*.pfx

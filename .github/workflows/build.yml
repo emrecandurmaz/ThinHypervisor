@@ -1,0 +1,45 @@
+name: Build and Sign ThinHypervisor
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Setup NuGet
+        uses: NuGet/setup-nuget@v2
+
+      - name: Restore WDK and SDK NuGet packages
+        run: nuget restore packages.config -PackagesDirectory packages
+
+      - name: Build Hypervisor Driver (x64 Release)
+        run: msbuild .\driver\ThinHypervisor.vcxproj /p:Configuration=Release /p:Platform=x64
+
+      - name: Test-Sign Driver (.sys)
+        shell: powershell
+        run: |
+          $sys = ".\driver\build\x64\Release\ThinHypervisor.sys"
+          $cer = ".\driver\build\x64\Release\ThinHypervisorTest.cer"
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=ThinHypervisorTest" -CertStoreLocation "Cert:\CurrentUser\My" -HashAlgorithm SHA256
+          Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint /s My $sys
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThinHypervisor-x64
+          path: |
+            driver/build/x64/Release/ThinHypervisor.sys
+            driver/build/x64/Release/ThinHypervisorTest.cer
+            verifier/verify_hypervisor.py
+            deploy.ps1
