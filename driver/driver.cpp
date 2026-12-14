@@ -18,6 +18,15 @@ static void InjectGp() {
     VmxWrite(VM_ENTRY_EXCEPTION_ERROR_CODE, 0);
 }
 
+static BOOLEAN DevirtualizeCurrentExit(GUEST_REGS* regs, UINT64 target_rip) {
+    regs->rip = target_rip;
+    regs->rsp = VmxRead(GUEST_RSP);
+    regs->rflags = VmxRead(GUEST_RFLAGS);
+    __writemsr(MSR_IA32_FS_BASE, VmxRead(GUEST_FS_BASE));
+    __writemsr(MSR_IA32_GS_BASE, VmxRead(GUEST_GS_BASE));
+    return FALSE;
+}
+
 static UINT32 AdjustControls(UINT32 desired, ULONG msr_id) {
     UINT64 msr = __readmsr(msr_id);
     UINT32 allowed0 = (UINT32)(msr & 0xFFFFFFFFULL);
@@ -140,12 +149,13 @@ static void SetupVmcs(VCPU_DATA* vcpu) {
     VmxWrite(GUEST_SYSENTER_ESP, __readmsr(MSR_IA32_SYSENTER_ESP));
     VmxWrite(GUEST_SYSENTER_EIP, __readmsr(MSR_IA32_SYSENTER_EIP));
 
-    VmxWrite(HOST_ES_SELECTOR, es & 0xF8);
+    // Intel SDM requirement: HOST FS/GS selectors must have RPL/TI=0; zeroing them avoids GS_BASE clobbering
+    VmxWrite(HOST_ES_SELECTOR, 0);
     VmxWrite(HOST_CS_SELECTOR, cs & 0xF8);
     VmxWrite(HOST_SS_SELECTOR, ss & 0xF8);
-    VmxWrite(HOST_DS_SELECTOR, ds & 0xF8);
-    VmxWrite(HOST_FS_SELECTOR, fs & 0xF8);
-    VmxWrite(HOST_GS_SELECTOR, gs & 0xF8);
+    VmxWrite(HOST_DS_SELECTOR, 0);
+    VmxWrite(HOST_FS_SELECTOR, 0);
+    VmxWrite(HOST_GS_SELECTOR, 0);
     VmxWrite(HOST_TR_SELECTOR, tr & 0xF8);
 
     VmxWrite(HOST_CR0, cr0);
@@ -330,12 +340,9 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
 
     if (reason == 18) { // VMCALL
         if (regs->rax == HV_VMCALL_DEVIRTUALIZE) {
-            regs->rip = rip + len;
-            regs->rsp = VmxRead(GUEST_RSP);
-            regs->rflags = VmxRead(GUEST_RFLAGS);
-            __writemsr(MSR_IA32_FS_BASE, VmxRead(GUEST_FS_BASE));
-            __writemsr(MSR_IA32_GS_BASE, VmxRead(GUEST_GS_BASE));
-            return FALSE;
+            ULONG idx = KeGetCurrentProcessorNumberEx(nullptr);
+            if (g_Vcpus && idx < g_CpuCount) g_Vcpus[idx].Virtualized = FALSE;
+            return DevirtualizeCurrentExit(regs, rip + len);
         }
         VmxWrite(VM_ENTRY_INTR_INFO_FIELD, 0x80000306ULL);
         return TRUE;
@@ -384,8 +391,11 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    VmxWrite(GUEST_RIP, rip + len);
-    return TRUE;
+    // Fail-safe: Unexpected VM-Exit -> log & cleanly devirtualize this vCPU instead of freezing OS
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "[ThinHypervisor] Unexpected VM-Exit reason %lu at RIP=0x%llX -> failing open.\n", reason, rip);
+    ULONG idx = KeGetCurrentProcessorNumberEx(nullptr);
+    if (g_Vcpus && idx < g_CpuCount) g_Vcpus[idx].Virtualized = FALSE;
+    return DevirtualizeCurrentExit(regs, rip);
 }
 
 static void FreeAllVcpus() {
@@ -398,7 +408,9 @@ static void FreeAllVcpus() {
             aff.Group = proc_num.Group;
             aff.Mask = 1ULL << proc_num.Number;
             KeSetSystemGroupAffinityThread(&aff, &old_aff);
-            AsmVmCall(HV_VMCALL_DEVIRTUALIZE);
+            if (g_Vcpus[i].Virtualized) {
+                AsmVmCall(HV_VMCALL_DEVIRTUALIZE);
+            }
             KeRevertToUserGroupAffinityThread(&old_aff);
             g_Vcpus[i].Virtualized = FALSE;
         }
