@@ -117,9 +117,16 @@ static void SetupVmcs(VCPU_DATA* vcpu) {
     VmxWrite(GUEST_GDTR_BASE, gdtr.Base);
     VmxWrite(GUEST_IDTR_BASE, idtr.Base);
 
-    VmxWrite(GUEST_CR0, __readcr0());
+    UINT64 cr0 = __readcr0();
+    UINT64 cr4 = __readcr4();
+    VmxWrite(CR0_GUEST_HOST_MASK, 0);
+    VmxWrite(CR4_GUEST_HOST_MASK, 1ULL << 13);
+    VmxWrite(CR0_READ_SHADOW, cr0);
+    VmxWrite(CR4_READ_SHADOW, cr4 & ~(1ULL << 13));
+
+    VmxWrite(GUEST_CR0, cr0);
     VmxWrite(GUEST_CR3, __readcr3());
-    VmxWrite(GUEST_CR4, __readcr4());
+    VmxWrite(GUEST_CR4, cr4);
     VmxWrite(GUEST_DR7, __readdr(7));
     VmxWrite(GUEST_RFLAGS, __readeflags());
     VmxWrite(GUEST_SYSENTER_CS, __readmsr(MSR_IA32_SYSENTER_CS));
@@ -134,9 +141,9 @@ static void SetupVmcs(VCPU_DATA* vcpu) {
     VmxWrite(HOST_GS_SELECTOR, gs & 0xF8);
     VmxWrite(HOST_TR_SELECTOR, tr & 0xF8);
 
-    VmxWrite(HOST_CR0, __readcr0());
+    VmxWrite(HOST_CR0, cr0);
     VmxWrite(HOST_CR3, __readcr3());
-    VmxWrite(HOST_CR4, __readcr4());
+    VmxWrite(HOST_CR4, cr4);
     VmxWrite(HOST_FS_BASE, __readmsr(MSR_IA32_FS_BASE));
     VmxWrite(HOST_GS_BASE, __readmsr(MSR_IA32_GS_BASE));
     VmxWrite(HOST_TR_BASE, GetSegmentBase(tr, gdtr.Base));
@@ -199,6 +206,50 @@ static BOOLEAN VirtualizeCurrentCpu(VCPU_DATA* vcpu) {
     return TRUE;
 }
 
+static void HandleCrAccess(GUEST_REGS* regs) {
+    UINT64 qual = VmxRead(EXIT_QUALIFICATION);
+    UINT32 cr_num = (UINT32)(qual & 0xF);
+    UINT32 access_type = (UINT32)((qual >> 4) & 0x3);
+    UINT32 reg = (UINT32)((qual >> 8) & 0xF);
+    UINT64* gpr = &regs->rax;
+
+    if (access_type == 0) { // MOV to CR
+        UINT64 val = (reg == 4) ? VmxRead(GUEST_RSP) : gpr[reg];
+        if (cr_num == 0) {
+            UINT64 fixed = (val | __readmsr(MSR_IA32_VMX_CR0_FIXED0)) & __readmsr(MSR_IA32_VMX_CR0_FIXED1);
+            VmxWrite(GUEST_CR0, fixed);
+            VmxWrite(CR0_READ_SHADOW, val);
+        } else if (cr_num == 3) {
+            VmxWrite(GUEST_CR3, val & ~(1ULL << 63));
+        } else if (cr_num == 4) {
+            UINT64 fixed = (val | __readmsr(MSR_IA32_VMX_CR4_FIXED0)) & __readmsr(MSR_IA32_VMX_CR4_FIXED1);
+            VmxWrite(GUEST_CR4, fixed);
+            VmxWrite(CR4_READ_SHADOW, val & ~(1ULL << 13));
+        } else if (cr_num == 8) {
+            __writecr8(val);
+        }
+    } else if (access_type == 1) { // MOV from CR
+        UINT64 val = 0;
+        if (cr_num == 0) val = VmxRead(GUEST_CR0);
+        else if (cr_num == 3) val = VmxRead(GUEST_CR3);
+        else if (cr_num == 4) val = VmxRead(GUEST_CR4);
+        else if (cr_num == 8) val = __readcr8();
+
+        if (reg == 4) VmxWrite(GUEST_RSP, val);
+        else gpr[reg] = val;
+    } else if (access_type == 2) { // CLTS
+        UINT64 cr0 = VmxRead(GUEST_CR0) & ~(1ULL << 3);
+        VmxWrite(GUEST_CR0, cr0);
+        VmxWrite(CR0_READ_SHADOW, cr0);
+    } else if (access_type == 3) { // LMSW
+        UINT16 msw = (UINT16)((qual >> 16) & 0xFFFF);
+        UINT64 cr0 = (VmxRead(GUEST_CR0) & ~0xFULL) | (msw & 0xFULL);
+        cr0 = (cr0 | __readmsr(MSR_IA32_VMX_CR0_FIXED0)) & __readmsr(MSR_IA32_VMX_CR0_FIXED1);
+        VmxWrite(GUEST_CR0, cr0);
+        VmxWrite(CR0_READ_SHADOW, cr0);
+    }
+}
+
 extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
     UINT32 reason = (UINT32)(VmxRead(VM_EXIT_REASON) & 0xFFFF);
     UINT64 rip = VmxRead(GUEST_RIP);
@@ -222,6 +273,12 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
+    if (reason == 13) { // INVD
+        __wbinvd();
+        VmxWrite(GUEST_RIP, rip + len);
+        return TRUE;
+    }
+
     if (reason == 18 && regs->rax == HV_VMCALL_DEVIRTUALIZE) { // VMCALL
         regs->rip = rip + len;
         regs->rsp = VmxRead(GUEST_RSP);
@@ -229,6 +286,12 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         __writemsr(MSR_IA32_FS_BASE, VmxRead(GUEST_FS_BASE));
         __writemsr(MSR_IA32_GS_BASE, VmxRead(GUEST_GS_BASE));
         return FALSE;
+    }
+
+    if (reason == 28) { // MOV CR
+        HandleCrAccess(regs);
+        VmxWrite(GUEST_RIP, rip + len);
+        return TRUE;
     }
 
     if (reason == 31) { // RDMSR
@@ -242,6 +305,13 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
     if (reason == 32) { // WRMSR
         UINT64 val = ((regs->rdx & 0xFFFFFFFFULL) << 32) | (regs->rax & 0xFFFFFFFFULL);
         __writemsr((ULONG)regs->rcx, val);
+        VmxWrite(GUEST_RIP, rip + len);
+        return TRUE;
+    }
+
+    if (reason == 55) { // XSETBV
+        UINT64 val = ((regs->rdx & 0xFFFFFFFFULL) << 32) | (regs->rax & 0xFFFFFFFFULL);
+        _xsetbv((UINT32)regs->rcx, val);
         VmxWrite(GUEST_RIP, rip + len);
         return TRUE;
     }
