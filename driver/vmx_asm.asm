@@ -132,10 +132,26 @@ AsmVmExitHandler PROC
     push rcx
     push rax
 
-    mov rcx, rsp            ; GUEST_REGS*
-    sub rsp, 20h            ; Shadow space (16-byte aligned)
+    sub rsp, 60h            ; Save volatile XMM0-XMM5 (16-byte aligned)
+    movaps [rsp + 00h], xmm0
+    movaps [rsp + 10h], xmm1
+    movaps [rsp + 20h], xmm2
+    movaps [rsp + 30h], xmm3
+    movaps [rsp + 40h], xmm4
+    movaps [rsp + 50h], xmm5
+
+    lea rcx, [rsp + 60h]    ; GUEST_REGS*
+    sub rsp, 20h            ; Shadow space
     call VmExitDispatch
     add rsp, 20h
+
+    movaps xmm0, [rsp + 00h]
+    movaps xmm1, [rsp + 10h]
+    movaps xmm2, [rsp + 20h]
+    movaps xmm3, [rsp + 30h]
+    movaps xmm4, [rsp + 40h]
+    movaps xmm5, [rsp + 50h]
+    add rsp, 60h
 
     test al, al
     jz devirtualize
