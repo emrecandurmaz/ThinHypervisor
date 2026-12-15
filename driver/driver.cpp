@@ -3,6 +3,7 @@
 static VCPU_DATA* g_Vcpus = nullptr;
 static ULONG g_CpuCount = 0;
 static UINT64 g_SupportedXcr0 = 0;
+static UINT64 g_SystemCr3 = 0;
 
 static volatile LONG64 g_ExitCount = 0;
 static volatile LONG64 g_FirstUnexpectedReason = -1;
@@ -177,7 +178,7 @@ static void SetupVmcs(VCPU_DATA* vcpu) {
     VmxWrite(HOST_TR_SELECTOR, tr & 0xF8);
 
     VmxWrite(HOST_CR0, cr0);
-    VmxWrite(HOST_CR3, __readcr3());
+    VmxWrite(HOST_CR3, g_SystemCr3);
     VmxWrite(HOST_CR4, cr4);
     VmxWrite(HOST_FS_BASE, __readmsr(MSR_IA32_FS_BASE));
     VmxWrite(HOST_GS_BASE, __readmsr(MSR_IA32_GS_BASE));
@@ -338,7 +339,7 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
 
     InterlockedIncrement64(&g_ExitCount);
 
-    if (reason == 0) { // Exception or NMI -> clear NMI-blocking bit and mask reserved bit 12 before re-injection
+    if (reason == 0) { // Exception or NMI
         UINT32 intr_info = (UINT32)VmxRead(VM_EXIT_INTR_INFO);
         UINT32 entry_intr = intr_info & 0x80000FFFU;
         if (((entry_intr >> 8) & 0x7) == 2) {
@@ -376,7 +377,7 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 12) { // HLT -> advance past HLT cleanly with PAUSE
+    if (reason == 12) { // HLT
         _mm_pause();
         VmxWrite(GUEST_RIP, rip + len);
         return TRUE;
@@ -501,6 +502,27 @@ static void FreeAllVcpus() {
     g_Vcpus = nullptr;
 }
 
+static void SystemCr3Worker(PVOID Context) {
+    UNREFERENCED_PARAMETER(Context);
+    g_SystemCr3 = __readcr3();
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static NTSTATUS CaptureSystemCr3() {
+    HANDLE thread_handle = nullptr;
+    NTSTATUS status = PsCreateSystemThread(&thread_handle, THREAD_ALL_ACCESS, nullptr, nullptr, nullptr, SystemCr3Worker, nullptr);
+    if (!NT_SUCCESS(status)) return status;
+
+    PVOID thread_obj = nullptr;
+    status = ObReferenceObjectByHandle(thread_handle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, &thread_obj, nullptr);
+    ZwClose(thread_handle);
+    if (!NT_SUCCESS(status)) return status;
+
+    KeWaitForSingleObject(thread_obj, Executive, KernelMode, FALSE, nullptr);
+    ObDereferenceObject(thread_obj);
+    return g_SystemCr3 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
 static void DriverUnload(PDRIVER_OBJECT DriverObject) {
     UNREFERENCED_PARAMETER(DriverObject);
     FreeAllVcpus();
@@ -515,6 +537,11 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
 
     if (!IsVmxSupported()) {
         return STATUS_NOT_SUPPORTED;
+    }
+
+    NTSTATUS status = CaptureSystemCr3();
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     int cpu_info[4] = { 0 };
