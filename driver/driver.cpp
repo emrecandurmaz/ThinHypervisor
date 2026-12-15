@@ -2,18 +2,27 @@
 
 #define IOCTL_THINHV_TELEMETRY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+extern "C" {
+    volatile LONG64 g_AsmExitCount = 0;
+    volatile UINT64 g_AsmLastReason = 0;
+    volatile UINT64 g_AsmLastQual = 0;
+    volatile UINT64 g_AsmLastRip = 0;
+    volatile UINT64 g_AsmStage = 0;
+}
+
 #pragma pack(push, 1)
 typedef struct _HV_TELEMETRY_DATA {
-    LONG64 ExitCount;
+    LONG64 AsmExitCount;
+    UINT64 AsmLastReason;
+    UINT64 AsmLastQual;
+    UINT64 AsmLastRip;
+    UINT64 AsmStage;
     LONG64 UnexpectedReason;
     UINT64 UnexpectedQual;
     UINT64 UnexpectedRip;
-    UINT64 UnexpectedCr0;
-    UINT64 UnexpectedCr4;
     UINT32 UnexpectedCs;
     UINT32 UnexpectedLen;
     UINT64 VmResumeError;
-    UINT64 VmResumeReason;
     UINT32 VirtualizedCpus;
     UINT32 TotalCpus;
     UINT8  InstrBytes[16];
@@ -22,12 +31,12 @@ typedef struct _HV_TELEMETRY_DATA {
 
 static VCPU_DATA* g_Vcpus = nullptr;
 static ULONG g_CpuCount = 0;
-static ULONG g_TargetCpuCount = 1; // Isolate CPU 0 first so CPUs 1..N never freeze Windows
+static ULONG g_TargetCpuCount = 1;
 static UINT64 g_SupportedXcr0 = 0;
 static UINT64 g_SystemCr3 = 0;
 
 static volatile LONG64 g_ExitCount = 0;
-static HV_TELEMETRY_DATA g_Telemetry = { 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } };
+static HV_TELEMETRY_DATA g_Telemetry = { 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, { 0 } };
 
 static UINT64 VmxRead(ULONG field) {
     size_t val = 0;
@@ -73,7 +82,6 @@ extern "C" void OnVmResumeFailed(GUEST_REGS* regs) {
         g_Vcpus[idx].Virtualized = FALSE;
     }
     g_Telemetry.VmResumeError = VmxRead(VM_INSTRUCTION_ERROR);
-    g_Telemetry.VmResumeReason = VmxRead(VM_EXIT_REASON) & 0xFFFF;
     regs->rip = VmxRead(GUEST_RIP);
     regs->rsp = VmxRead(GUEST_RSP);
     regs->rflags = VmxRead(GUEST_RFLAGS);
@@ -446,11 +454,6 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
             regs->rbx = 0x6E696854; // "Thin"
             regs->rcx = 0x522D5648; // "HV-R"
             regs->rdx = 0x31676E69; // "ing1"
-        } else if (leaf == HV_CPUID_TELEMETRY_LEAF) {
-            regs->rax = (UINT32)g_Telemetry.UnexpectedReason;
-            regs->rbx = (UINT32)g_Telemetry.UnexpectedQual;
-            regs->rcx = (UINT32)g_Telemetry.VmResumeError;
-            regs->rdx = (UINT32)g_Telemetry.VmResumeReason;
         } else {
             int cpu_info[4] = { 0 };
             __cpuidex(cpu_info, (int)regs->rax, (int)regs->rcx);
@@ -463,25 +466,25 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 12 || reason == 36 || reason == 39 || reason == 40) { // HLT / MWAIT / MONITOR / PAUSE
+    if (reason == 12 || reason == 36 || reason == 39 || reason == 40) {
         _mm_pause();
         AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
-    if (reason == 13 || reason == 54) { // INVD / WBINVD
+    if (reason == 13 || reason == 54) {
         __wbinvd();
         AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
-    if (reason == 14) { // INVLPG
+    if (reason == 14) {
         __invlpg((void*)VmxRead(EXIT_QUALIFICATION));
         AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
-    if (reason == 15) { // RDPMC
+    if (reason == 15) {
         UINT64 val = __readpmc((ULONG)regs->rcx);
         regs->rax = (UINT32)(val & 0xFFFFFFFFULL);
         regs->rdx = (UINT32)(val >> 32);
@@ -489,7 +492,7 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 16) { // RDTSC
+    if (reason == 16) {
         UINT64 tsc = __rdtsc();
         regs->rax = (UINT32)(tsc & 0xFFFFFFFFULL);
         regs->rdx = (UINT32)(tsc >> 32);
@@ -505,35 +508,35 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason >= 19 && reason <= 27) { // Guest VMX instructions -> #UD
+    if (reason >= 19 && reason <= 27) {
         InjectUd();
         return TRUE;
     }
 
-    if (reason == 28) { // MOV CR
+    if (reason == 28) {
         HandleCrAccess(regs);
         AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
-    if (reason == 29) { // MOV DR
+    if (reason == 29) {
         HandleDrAccess(regs);
         AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
-    if (reason == 30) { // I/O instruction (IN / OUT)
+    if (reason == 30) {
         HandleIoInstruction(regs);
         AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
-    if (reason == 31 || reason == 32) { // Unmapped RDMSR / WRMSR -> #GP(0)
+    if (reason == 31 || reason == 32) {
         InjectGp();
         return TRUE;
     }
 
-    if (reason == 51) { // RDTSCP
+    if (reason == 51) {
         unsigned int aux = 0;
         UINT64 tsc = __rdtscp(&aux);
         regs->rax = (UINT32)(tsc & 0xFFFFFFFFULL);
@@ -543,7 +546,7 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 55) { // XSETBV
+    if (reason == 55) {
         if (!HandleXsetbv(regs)) {
             InjectGp();
             return TRUE;
@@ -552,13 +555,10 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    // Unexpected exit: capture full diagnostic snapshot and fail-open safely!
     UINT32 cs = (UINT32)VmxRead(GUEST_CS_SELECTOR);
     if (InterlockedCompareExchange64(&g_Telemetry.UnexpectedReason, (LONG64)reason, -1) == -1) {
         g_Telemetry.UnexpectedQual = VmxRead(EXIT_QUALIFICATION);
         g_Telemetry.UnexpectedRip = rip;
-        g_Telemetry.UnexpectedCr0 = VmxRead(GUEST_CR0);
-        g_Telemetry.UnexpectedCr4 = VmxRead(GUEST_CR4);
         g_Telemetry.UnexpectedCs = cs;
         g_Telemetry.UnexpectedLen = (UINT32)len;
         if ((cs & 3) == 0 && rip >= 0xFFFF800000000000ULL && MmIsAddressValid((PVOID)rip)) {
@@ -567,11 +567,9 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
     }
 
     if ((cs & 3) == 0) {
-        // Ring 0: safely devirtualize CPU 0 at exact RIP (CR3 restored cleanly in assembly)
         return DevirtualizeCurrentExit(regs, rip);
     }
 
-    // Ring 3: inject #UD instead of executing vmxoff on user stack
     InjectUd();
     return TRUE;
 }
@@ -592,7 +590,11 @@ static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
     if (stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_THINHV_TELEMETRY) {
         if (stack->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(HV_TELEMETRY_DATA)) {
-            g_Telemetry.ExitCount = g_ExitCount;
+            g_Telemetry.AsmExitCount = g_AsmExitCount;
+            g_Telemetry.AsmLastReason = g_AsmLastReason;
+            g_Telemetry.AsmLastQual = g_AsmLastQual;
+            g_Telemetry.AsmLastRip = g_AsmLastRip;
+            g_Telemetry.AsmStage = g_AsmStage;
             ULONG active = 0;
             if (g_Vcpus) {
                 for (ULONG i = 0; i < g_CpuCount; i++) {
