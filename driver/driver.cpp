@@ -21,6 +21,14 @@ static void VmxWrite(ULONG field, UINT64 val) {
     __vmx_vmwrite(field, val);
 }
 
+static void AdvanceGuestRip(UINT64 rip, UINT64 len) {
+    UINT64 intr_state = VmxRead(GUEST_INTERRUPTIBILITY_INFO);
+    if (intr_state & 0x3ULL) {
+        VmxWrite(GUEST_INTERRUPTIBILITY_INFO, intr_state & ~0x3ULL);
+    }
+    VmxWrite(GUEST_RIP, rip + len);
+}
+
 static void InjectGp() {
     VmxWrite(VM_ENTRY_INTR_INFO_FIELD, 0x80000B0DULL);
     VmxWrite(VM_ENTRY_EXCEPTION_ERROR_CODE, 0);
@@ -425,25 +433,25 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
             regs->rcx = (UINT32)cpu_info[2];
             regs->rdx = (UINT32)cpu_info[3];
         }
-        VmxWrite(GUEST_RIP, rip + len);
+        AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
     if (reason == 12 || reason == 36 || reason == 39 || reason == 40) { // HLT / MWAIT / MONITOR / PAUSE
         _mm_pause();
-        VmxWrite(GUEST_RIP, rip + len);
+        AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
     if (reason == 13 || reason == 54) { // INVD / WBINVD
         __wbinvd();
-        VmxWrite(GUEST_RIP, rip + len);
+        AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
     if (reason == 14) { // INVLPG
         __invlpg((void*)VmxRead(EXIT_QUALIFICATION));
-        VmxWrite(GUEST_RIP, rip + len);
+        AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
@@ -451,7 +459,7 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         UINT64 val = __readpmc((ULONG)regs->rcx);
         regs->rax = (UINT32)(val & 0xFFFFFFFFULL);
         regs->rdx = (UINT32)(val >> 32);
-        VmxWrite(GUEST_RIP, rip + len);
+        AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
@@ -459,7 +467,7 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         UINT64 tsc = __rdtsc();
         regs->rax = (UINT32)(tsc & 0xFFFFFFFFULL);
         regs->rdx = (UINT32)(tsc >> 32);
-        VmxWrite(GUEST_RIP, rip + len);
+        AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
@@ -478,19 +486,19 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
 
     if (reason == 28) { // MOV CR
         HandleCrAccess(regs);
-        VmxWrite(GUEST_RIP, rip + len);
+        AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
     if (reason == 29) { // MOV DR
         HandleDrAccess(regs);
-        VmxWrite(GUEST_RIP, rip + len);
+        AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
     if (reason == 30) { // I/O instruction (IN / OUT)
         HandleIoInstruction(regs);
-        VmxWrite(GUEST_RIP, rip + len);
+        AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
@@ -505,7 +513,7 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         regs->rax = (UINT32)(tsc & 0xFFFFFFFFULL);
         regs->rdx = (UINT32)(tsc >> 32);
         regs->rcx = aux;
-        VmxWrite(GUEST_RIP, rip + len);
+        AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
@@ -514,19 +522,16 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
             InjectGp();
             return TRUE;
         }
-        VmxWrite(GUEST_RIP, rip + len);
+        AdvanceGuestRip(rip, len);
         return TRUE;
     }
 
-    // Record any remaining unexpected exit WITHOUT crashing CR3
     if (InterlockedCompareExchange64(&g_FirstUnexpectedReason, (LONG64)reason, -1) == -1) {
         g_FirstUnexpectedQual = VmxRead(EXIT_QUALIFICATION);
     }
 
     if (len > 0 && len <= 15) {
-        VmxWrite(GUEST_RIP, rip + len);
-    } else {
-        InjectUd();
+        AdvanceGuestRip(rip, len);
     }
     return TRUE;
 }
