@@ -7,7 +7,6 @@ static UINT64 g_SupportedXcr0 = 0;
 static volatile LONG64 g_ExitCount = 0;
 static volatile LONG64 g_FirstUnexpectedReason = -1;
 static volatile UINT64 g_FirstUnexpectedQual = 0;
-static volatile UINT64 g_FirstUnexpectedRip = 0;
 static volatile UINT64 g_VmResumeError = 0;
 static volatile UINT64 g_VmResumeReason = 0;
 
@@ -40,6 +39,7 @@ static BOOLEAN DevirtualizeCurrentExit(GUEST_REGS* regs, UINT64 target_rip) {
     regs->rflags = VmxRead(GUEST_RFLAGS);
     __writemsr(MSR_IA32_FS_BASE, VmxRead(GUEST_FS_BASE));
     __writemsr(MSR_IA32_GS_BASE, VmxRead(GUEST_GS_BASE));
+    __writecr3(VmxRead(GUEST_CR3));
     return FALSE;
 }
 
@@ -55,6 +55,7 @@ extern "C" void OnVmResumeFailed(GUEST_REGS* regs) {
     regs->rflags = VmxRead(GUEST_RFLAGS);
     __writemsr(MSR_IA32_FS_BASE, VmxRead(GUEST_FS_BASE));
     __writemsr(MSR_IA32_GS_BASE, VmxRead(GUEST_GS_BASE));
+    __writecr3(VmxRead(GUEST_CR3));
 }
 
 static UINT32 AdjustControls(UINT32 desired, ULONG msr_id) {
@@ -296,6 +297,38 @@ static void HandleCrAccess(GUEST_REGS* regs) {
     }
 }
 
+static void HandleDrAccess(GUEST_REGS* regs) {
+    UINT64 qual = VmxRead(EXIT_QUALIFICATION);
+    UINT32 dr_num = (UINT32)(qual & 0x7);
+    UINT32 dir = (UINT32)((qual >> 4) & 0x1);
+    UINT32 reg = (UINT32)((qual >> 8) & 0xF);
+    UINT64* gpr = &regs->rax;
+
+    if (dir == 0) { // MOV DR, GPR
+        UINT64 val = (reg == 4) ? VmxRead(GUEST_RSP) : gpr[reg];
+        switch (dr_num) {
+            case 0: __writedr(0, val); break;
+            case 1: __writedr(1, val); break;
+            case 2: __writedr(2, val); break;
+            case 3: __writedr(3, val); break;
+            case 6: __writedr(6, val); break;
+            case 7: VmxWrite(GUEST_DR7, val); break;
+        }
+    } else { // MOV GPR, DR
+        UINT64 val = 0;
+        switch (dr_num) {
+            case 0: val = __readdr(0); break;
+            case 1: val = __readdr(1); break;
+            case 2: val = __readdr(2); break;
+            case 3: val = __readdr(3); break;
+            case 6: val = __readdr(6); break;
+            case 7: val = VmxRead(GUEST_DR7); break;
+        }
+        if (reg == 4) VmxWrite(GUEST_RSP, val);
+        else gpr[reg] = val;
+    }
+}
+
 static BOOLEAN HandleXsetbv(GUEST_REGS* regs) {
     UINT16 cs = (UINT16)VmxRead(GUEST_CS_SELECTOR);
     if ((cs & 3) != 0) return FALSE;
@@ -316,6 +349,15 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
     UINT64 len = VmxRead(VM_EXIT_INSTRUCTION_LEN);
 
     InterlockedIncrement64(&g_ExitCount);
+
+    if (reason == 0) { // Exception or NMI -> re-inject directly into Guest without advancing RIP
+        UINT32 intr_info = (UINT32)VmxRead(VM_EXIT_INTR_INFO);
+        VmxWrite(VM_ENTRY_INTR_INFO_FIELD, intr_info);
+        if (intr_info & (1U << 11)) {
+            VmxWrite(VM_ENTRY_EXCEPTION_ERROR_CODE, VmxRead(VM_EXIT_INTR_ERROR_CODE));
+        }
+        return TRUE;
+    }
 
     if (reason == 10) { // CPUID
         UINT32 leaf = (UINT32)regs->rax;
@@ -341,8 +383,36 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
+    if (reason == 12) { // HLT
+        __halt();
+        VmxWrite(GUEST_RIP, rip + len);
+        return TRUE;
+    }
+
     if (reason == 13) { // INVD
         __wbinvd();
+        VmxWrite(GUEST_RIP, rip + len);
+        return TRUE;
+    }
+
+    if (reason == 14) { // INVLPG
+        __invlpg((void*)VmxRead(EXIT_QUALIFICATION));
+        VmxWrite(GUEST_RIP, rip + len);
+        return TRUE;
+    }
+
+    if (reason == 15) { // RDPMC
+        UINT64 val = __readpmc((ULONG)regs->rcx);
+        regs->rax = (UINT32)(val & 0xFFFFFFFFULL);
+        regs->rdx = (UINT32)(val >> 32);
+        VmxWrite(GUEST_RIP, rip + len);
+        return TRUE;
+    }
+
+    if (reason == 16) { // RDTSC
+        UINT64 tsc = __rdtsc();
+        regs->rax = (UINT32)(tsc & 0xFFFFFFFFULL);
+        regs->rdx = (UINT32)(tsc >> 32);
         VmxWrite(GUEST_RIP, rip + len);
         return TRUE;
     }
@@ -361,8 +431,30 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
+    if (reason == 29) { // MOV DR
+        HandleDrAccess(regs);
+        VmxWrite(GUEST_RIP, rip + len);
+        return TRUE;
+    }
+
     if (reason == 31 || reason == 32) { // Unmapped RDMSR / WRMSR -> #GP(0)
         InjectGp();
+        return TRUE;
+    }
+
+    if (reason == 40) { // PAUSE
+        _mm_pause();
+        VmxWrite(GUEST_RIP, rip + len);
+        return TRUE;
+    }
+
+    if (reason == 51) { // RDTSCP
+        unsigned int aux = 0;
+        UINT64 tsc = __rdtscp(&aux);
+        regs->rax = (UINT32)(tsc & 0xFFFFFFFFULL);
+        regs->rdx = (UINT32)(tsc >> 32);
+        regs->rcx = aux;
+        VmxWrite(GUEST_RIP, rip + len);
         return TRUE;
     }
 
@@ -375,15 +467,12 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    // Unexpected VM-Exit: record exact Reason & Qualification
     if (InterlockedCompareExchange64(&g_FirstUnexpectedReason, (LONG64)reason, -1) == -1) {
         g_FirstUnexpectedQual = VmxRead(EXIT_QUALIFICATION);
-        g_FirstUnexpectedRip = rip;
     }
 
     UINT16 cs = (UINT16)VmxRead(GUEST_CS_SELECTOR);
     if ((cs & 3) == 0) {
-        // Kernel mode: cleanly exit VMX on this single vCPU at exact RIP without advancing by stale len
         return DevirtualizeCurrentExit(regs, rip);
     }
 
@@ -423,8 +512,8 @@ static void DriverUnload(PDRIVER_OBJECT DriverObject) {
     UNREFERENCED_PARAMETER(DriverObject);
     FreeAllVcpus();
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-        "[ThinHypervisor] Unloaded. Exits=%lld FirstUnexp=%lld Qual=0x%llX UnexpRIP=0x%llX VmResumeErr=%llu\n",
-        g_ExitCount, g_FirstUnexpectedReason, g_FirstUnexpectedQual, g_FirstUnexpectedRip, g_VmResumeError);
+        "[ThinHypervisor] Unloaded. Exits=%lld FirstUnexp=%lld Qual=0x%llX VmResumeErr=%llu\n",
+        g_ExitCount, g_FirstUnexpectedReason, g_FirstUnexpectedQual, g_VmResumeError);
 }
 
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {

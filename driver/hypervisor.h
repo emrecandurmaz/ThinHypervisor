@@ -60,6 +60,7 @@ enum VMCS_FIELDS : ULONG {
     VM_INSTRUCTION_ERROR          = 0x4400,
     VM_EXIT_REASON                = 0x4402,
     VM_EXIT_INTR_INFO             = 0x4404,
+    VM_EXIT_INTR_ERROR_CODE       = 0x4406,
     VM_EXIT_INSTRUCTION_LEN       = 0x440C,
     GUEST_ES_LIMIT                = 0x4800,
     GUEST_CS_LIMIT                = 0x4802,
