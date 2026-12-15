@@ -30,31 +30,19 @@ static void InjectUd() {
 }
 
 static BOOLEAN DevirtualizeCurrentExit(GUEST_REGS* regs, UINT64 target_rip) {
-    ULONG idx = KeGetCurrentProcessorNumberEx(nullptr);
-    if (g_Vcpus && idx < g_CpuCount) {
-        g_Vcpus[idx].Virtualized = FALSE;
-    }
     regs->rip = target_rip;
     regs->rsp = VmxRead(GUEST_RSP);
     regs->rflags = VmxRead(GUEST_RFLAGS);
-    __writemsr(MSR_IA32_FS_BASE, VmxRead(GUEST_FS_BASE));
-    __writemsr(MSR_IA32_GS_BASE, VmxRead(GUEST_GS_BASE));
     __writecr3(VmxRead(GUEST_CR3));
     return FALSE;
 }
 
 extern "C" void OnVmResumeFailed(GUEST_REGS* regs) {
-    ULONG idx = KeGetCurrentProcessorNumberEx(nullptr);
-    if (g_Vcpus && idx < g_CpuCount) {
-        g_Vcpus[idx].Virtualized = FALSE;
-    }
     g_VmResumeError = VmxRead(VM_INSTRUCTION_ERROR);
     g_VmResumeReason = VmxRead(VM_EXIT_REASON) & 0xFFFF;
     regs->rip = VmxRead(GUEST_RIP);
     regs->rsp = VmxRead(GUEST_RSP);
     regs->rflags = VmxRead(GUEST_RFLAGS);
-    __writemsr(MSR_IA32_FS_BASE, VmxRead(GUEST_FS_BASE));
-    __writemsr(MSR_IA32_GS_BASE, VmxRead(GUEST_GS_BASE));
     __writecr3(VmxRead(GUEST_CR3));
 }
 
@@ -304,7 +292,7 @@ static void HandleDrAccess(GUEST_REGS* regs) {
     UINT32 reg = (UINT32)((qual >> 8) & 0xF);
     UINT64* gpr = &regs->rax;
 
-    if (dir == 0) { // MOV DR, GPR
+    if (dir == 0) {
         UINT64 val = (reg == 4) ? VmxRead(GUEST_RSP) : gpr[reg];
         switch (dr_num) {
             case 0: __writedr(0, val); break;
@@ -314,7 +302,7 @@ static void HandleDrAccess(GUEST_REGS* regs) {
             case 6: __writedr(6, val); break;
             case 7: VmxWrite(GUEST_DR7, val); break;
         }
-    } else { // MOV GPR, DR
+    } else {
         UINT64 val = 0;
         switch (dr_num) {
             case 0: val = __readdr(0); break;
@@ -350,7 +338,7 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
 
     InterlockedIncrement64(&g_ExitCount);
 
-    if (reason == 0) { // Exception or NMI -> re-inject directly into Guest without advancing RIP
+    if (reason == 0) { // Exception or NMI -> re-inject directly into Guest
         UINT32 intr_info = (UINT32)VmxRead(VM_EXIT_INTR_INFO);
         VmxWrite(VM_ENTRY_INTR_INFO_FIELD, intr_info);
         if (intr_info & (1U << 11)) {
@@ -383,11 +371,9 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 12) { // HLT -> enter guest HLT activity state (1) with STI/MOV-SS blocking cleared
-        UINT64 intr_state = VmxRead(GUEST_INTERRUPTIBILITY_INFO);
-        VmxWrite(GUEST_INTERRUPTIBILITY_INFO, intr_state & ~0x3ULL);
+    if (reason == 12) { // HLT -> advance past HLT cleanly with PAUSE
+        _mm_pause();
         VmxWrite(GUEST_RIP, rip + len);
-        VmxWrite(GUEST_ACTIVITY_STATE, 1);
         return TRUE;
     }
 

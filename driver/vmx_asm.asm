@@ -175,7 +175,6 @@ AsmVmExitHandler PROC
     add rsp, 10h
     vmresume
 
-    ; VMRESUME failed: restore stack pointer to GUEST_REGS and safely fail-open via VMXOFF
     sub rsp, 90h
     mov [rsp + 00h], rax
     mov [rsp + 08h], rcx
@@ -200,7 +199,31 @@ AsmVmExitHandler PROC
     jmp devirtualize
 
 devirtualize:
+    mov r8, 680Eh           ; GUEST_FS_BASE
+    vmread r9, r8
+    mov r8, 6810h           ; GUEST_GS_BASE
+    vmread r10, r8
+
     vmxoff
+
+    mov ax, 2Bh
+    mov ds, ax
+    mov es, ax
+    mov gs, ax
+    mov ax, 53h
+    mov fs, ax
+
+    mov ecx, 0C0000100h     ; MSR_IA32_FS_BASE
+    mov eax, r9d
+    mov rdx, r9
+    shr rdx, 32
+    wrmsr
+
+    mov ecx, 0C0000101h     ; MSR_IA32_GS_BASE
+    mov eax, r10d
+    mov rdx, r10
+    shr rdx, 32
+    wrmsr
 
     mov rax, [rsp + 80h]
     mov rdx, [rsp + 88h]
