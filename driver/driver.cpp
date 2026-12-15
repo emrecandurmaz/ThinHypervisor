@@ -103,7 +103,7 @@ static void SetupVmcs(VCPU_DATA* vcpu) {
 
     UINT32 pin_ctl = AdjustControls(0, use_true ? MSR_IA32_VMX_TRUE_PINBASED : MSR_IA32_VMX_PINBASED_CTLS);
     UINT32 proc_ctl = AdjustControls((1U << 28) | (1U << 31), use_true ? MSR_IA32_VMX_TRUE_PROCBASED : MSR_IA32_VMX_PROCBASED_CTLS);
-    UINT32 proc_ctl2 = AdjustControls((1U << 3) | (1U << 12) | (1U << 20) | (1U << 25), MSR_IA32_VMX_PROCBASED_CTLS2);
+    UINT32 proc_ctl2 = AdjustControls((1U << 3) | (1U << 12) | (1U << 20), MSR_IA32_VMX_PROCBASED_CTLS2);
     UINT32 exit_ctl = AdjustControls((1U << 9) | (1U << 15), use_true ? MSR_IA32_VMX_TRUE_EXIT : MSR_IA32_VMX_EXIT_CTLS);
     UINT32 entry_ctl = AdjustControls(1U << 9, use_true ? MSR_IA32_VMX_TRUE_ENTRY : MSR_IA32_VMX_ENTRY_CTLS);
 
@@ -230,9 +230,6 @@ static BOOLEAN VirtualizeCurrentCpu(VCPU_DATA* vcpu) {
     vcpu->MsrBitmapPa = MmGetPhysicalAddress(vcpu->MsrBitmapVa).QuadPart;
     vcpu->XssBitmapPa = MmGetPhysicalAddress(vcpu->XssBitmapVa).QuadPart;
 
-    KIRQL old_irql;
-    KeRaiseIrql(DISPATCH_LEVEL, &old_irql);
-
     UINT64 cr0 = __readcr0();
     cr0 = (cr0 | __readmsr(MSR_IA32_VMX_CR0_FIXED0)) & __readmsr(MSR_IA32_VMX_CR0_FIXED1);
     __writecr0(cr0);
@@ -241,31 +238,23 @@ static BOOLEAN VirtualizeCurrentCpu(VCPU_DATA* vcpu) {
     cr4 = (cr4 | __readmsr(MSR_IA32_VMX_CR4_FIXED0)) & __readmsr(MSR_IA32_VMX_CR4_FIXED1);
     __writecr4(cr4);
 
-    if (__vmx_on(&vcpu->VmxonPa) != 0) {
-        KeLowerIrql(old_irql);
-        return FALSE;
-    }
+    if (__vmx_on(&vcpu->VmxonPa) != 0) return FALSE;
     if (__vmx_vmclear(&vcpu->VmcsPa) != 0) {
         __vmx_off();
-        KeLowerIrql(old_irql);
         return FALSE;
     }
     if (__vmx_vmptrld(&vcpu->VmcsPa) != 0) {
         __vmx_off();
-        KeLowerIrql(old_irql);
         return FALSE;
     }
 
     SetupVmcs(vcpu);
-    BOOLEAN launched = AsmVmxLaunch();
-    if (!launched) {
+    if (!AsmVmxLaunch()) {
         __vmx_off();
-        KeLowerIrql(old_irql);
         return FALSE;
     }
 
     vcpu->Virtualized = TRUE;
-    KeLowerIrql(old_irql);
     return TRUE;
 }
 
@@ -386,6 +375,7 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
+    // Unexpected VM-Exit: record exact Reason & Qualification
     if (InterlockedCompareExchange64(&g_FirstUnexpectedReason, (LONG64)reason, -1) == -1) {
         g_FirstUnexpectedQual = VmxRead(EXIT_QUALIFICATION);
         g_FirstUnexpectedRip = rip;
@@ -393,11 +383,10 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
 
     UINT16 cs = (UINT16)VmxRead(GUEST_CS_SELECTOR);
     if ((cs & 3) == 0) {
-        // Kernel mode: cleanly fail-open at exact RIP without advancing by stale len
+        // Kernel mode: cleanly exit VMX on this single vCPU at exact RIP without advancing by stale len
         return DevirtualizeCurrentExit(regs, rip);
     }
 
-    // User mode: never execute vmxoff on Ring 3 stack; inject #UD
     InjectUd();
     return TRUE;
 }

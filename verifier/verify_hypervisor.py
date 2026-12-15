@@ -8,7 +8,7 @@ def raw_cpuid(fn, leaf):
     fn(None, leaf, out_buf)
     return out_buf[0], out_buf[1], out_buf[2], out_buf[3]
 
-def query_hv(seconds=1):
+def query_hv(seconds=6):
     k32 = ctypes.windll.kernel32
     k32.VirtualAlloc.restype = ctypes.c_void_p
     k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32]
@@ -23,19 +23,24 @@ def query_hv(seconds=1):
     fn_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32))
     fn = fn_type(mem)
 
-    for i in range(seconds):
+    ticks = int(seconds * 5)
+    last_unexp = None
+    for i in range(ticks):
         eax, ebx, ecx, edx = raw_cpuid(fn, 0x13371337)
         sig = struct.pack("<III", ebx, ecx, edx)
         if sig == b"ThinHV-Ring1":
             u_reason, u_qual, vmr_err, vmr_rsn = raw_cpuid(fn, 0x13371338)
-            status = "Temiz" if u_reason == 0xFFFFFFFF else f"Reason={u_reason} Qual=0x{u_qual:08X}"
-            vmr = f" | VmResumeErr={vmr_err} (Reason={vmr_rsn})" if vmr_err != 0 else ""
-            print(f"[{i+1}s] DOGRULANDI (Ring -1) | TotalExits={eax} | Unexpected={status}{vmr}", flush=True)
+            if u_reason != 0xFFFFFFFF and last_unexp != u_reason:
+                last_unexp = u_reason
+                print(f"[{i*0.2:.1f}s] YAKALANDI -> UnexpectedReason={u_reason} | Qual=0x{u_qual:08X} | VmResumeErr={vmr_err}", flush=True)
+            elif i % 5 == 0:
+                status = "Temiz" if u_reason == 0xFFFFFFFF else f"Reason={u_reason}"
+                print(f"[{i*0.2:.1f}s] Ring -1 Aktif | TotalExits={eax} | Status={status}", flush=True)
         else:
-            print(f"[{i+1}s] Hipervizor imzasi bulunamadi.", flush=True)
-        if i + 1 < seconds:
-            time.sleep(1)
+            if i % 5 == 0:
+                print(f"[{i*0.2:.1f}s] Hipervizor imzasi bulunamadi.", flush=True)
+        time.sleep(0.2)
 
 if __name__ == "__main__":
-    sec = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    sec = int(sys.argv[1]) if len(sys.argv) > 1 else 6
     query_hv(sec)
