@@ -1,10 +1,5 @@
 EXTERN VmExitDispatch : PROC
 EXTERN OnVmResumeFailed : PROC
-EXTERN g_AsmExitCount : QWORD
-EXTERN g_AsmLastReason : QWORD
-EXTERN g_AsmLastQual : QWORD
-EXTERN g_AsmLastRip : QWORD
-EXTERN g_AsmStage : QWORD
 
 .code
 
@@ -72,6 +67,11 @@ AsmVmCall PROC
     ret
 AsmVmCall ENDP
 
+AsmInvept PROC
+    db 66h, 0Fh, 38h, 80h, 0Ah  ; invept rcx, oword ptr [rdx]
+    ret
+AsmInvept ENDP
+
 AsmVmxLaunch PROC
     push rbx
     push rbp
@@ -137,21 +137,6 @@ AsmVmExitHandler PROC
     push rcx
     push rax
 
-    mov qword ptr [g_AsmStage], 1
-    lock inc qword ptr [g_AsmExitCount]
-
-    mov eax, 4402h          ; VM_EXIT_REASON
-    vmread rdx, rax
-    mov [g_AsmLastReason], rdx
-
-    mov eax, 6400h          ; EXIT_QUALIFICATION
-    vmread rdx, rax
-    mov [g_AsmLastQual], rdx
-
-    mov eax, 681Eh          ; GUEST_RIP
-    vmread rdx, rax
-    mov [g_AsmLastRip], rdx
-
     sub rsp, 60h
     movaps [rsp + 00h], xmm0
     movaps [rsp + 10h], xmm1
@@ -175,8 +160,6 @@ AsmVmExitHandler PROC
 
     test al, al
     jz devirtualize
-
-    mov qword ptr [g_AsmStage], 2
 
     pop rax
     pop rcx
@@ -221,8 +204,6 @@ AsmVmExitHandler PROC
     jmp devirtualize
 
 devirtualize:
-    mov qword ptr [g_AsmStage], 3
-
     mov r8, 680Eh           ; GUEST_FS_BASE
     vmread r9, r8
     mov r8, 6810h           ; GUEST_GS_BASE

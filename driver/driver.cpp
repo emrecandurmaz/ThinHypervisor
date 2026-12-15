@@ -2,41 +2,61 @@
 
 #define IOCTL_THINHV_TELEMETRY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
-extern "C" {
-    volatile LONG64 g_AsmExitCount = 0;
-    volatile UINT64 g_AsmLastReason = 0;
-    volatile UINT64 g_AsmLastQual = 0;
-    volatile UINT64 g_AsmLastRip = 0;
-    volatile UINT64 g_AsmStage = 0;
-}
+#define EPT_READ                (1ULL << 0)
+#define EPT_WRITE               (1ULL << 1)
+#define EPT_EXECUTE             (1ULL << 2)
+#define EPT_RWX                 (EPT_READ | EPT_WRITE | EPT_EXECUTE)
+#define EPT_LARGE_PAGE          (1ULL << 7)
+#define EPT_MEMTYPE_SHIFT       3
+#define EPT_PHYS_MASK           0x000FFFFFFFFFF000ULL
+
+#define EPT_PDPT_COUNT          1
+#define EPT_PD_COUNT            512 // 512 * 1 GB = 512 GB identity-mapped
+
+typedef struct _MTRR_RANGE {
+    UINT64 Base;
+    UINT64 Mask;
+    UINT8  Type;
+    BOOLEAN Valid;
+} MTRR_RANGE;
+
+typedef struct _EPT_STATE {
+    UINT64* Pml4Va;
+    UINT64  Pml4Pa;
+    UINT64* PdptVa;
+    UINT64  PdptPa;
+    UINT64* PdPoolVa; // 512 contiguous 4 KB pages
+    UINT64  PdPoolPa;
+    UINT64* PtLow2MbVa; // 4 KB table for first 2 MB (Fixed MTRR accuracy)
+    UINT64  PtLow2MbPa;
+    UINT64  Eptp;
+    BOOLEAN Active;
+} EPT_STATE;
 
 #pragma pack(push, 1)
 typedef struct _HV_TELEMETRY_DATA {
-    LONG64 AsmExitCount;
-    UINT64 AsmLastReason;
-    UINT64 AsmLastQual;
-    UINT64 AsmLastRip;
-    UINT64 AsmStage;
+    LONG64 ExitCount;
+    LONG64 EptViolations;
     LONG64 UnexpectedReason;
     UINT64 UnexpectedQual;
     UINT64 UnexpectedRip;
-    UINT32 UnexpectedCs;
-    UINT32 UnexpectedLen;
-    UINT64 VmResumeError;
+    UINT64 Eptp;
+    UINT32 EptActive;
     UINT32 VirtualizedCpus;
     UINT32 TotalCpus;
-    UINT8  InstrBytes[16];
+    UINT32 VmResumeError;
 } HV_TELEMETRY_DATA;
 #pragma pack(pop)
 
 static VCPU_DATA* g_Vcpus = nullptr;
 static ULONG g_CpuCount = 0;
-static ULONG g_TargetCpuCount = 1;
 static UINT64 g_SupportedXcr0 = 0;
 static UINT64 g_SystemCr3 = 0;
+static EPT_STATE g_Ept = { 0 };
 
 static volatile LONG64 g_ExitCount = 0;
-static HV_TELEMETRY_DATA g_Telemetry = { 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, { 0 } };
+static volatile LONG64 g_EptViolations = 0;
+static HV_TELEMETRY_DATA g_Telemetry = { 0, 0, -1, 0, 0, 0, 0, 0, 0, 0 };
 
 static UINT64 VmxRead(ULONG field) {
     size_t val = 0;
@@ -81,10 +101,161 @@ extern "C" void OnVmResumeFailed(GUEST_REGS* regs) {
     if (g_Vcpus && idx < g_CpuCount) {
         g_Vcpus[idx].Virtualized = FALSE;
     }
-    g_Telemetry.VmResumeError = VmxRead(VM_INSTRUCTION_ERROR);
+    g_Telemetry.VmResumeError = (UINT32)VmxRead(VM_INSTRUCTION_ERROR);
     regs->rip = VmxRead(GUEST_RIP);
     regs->rsp = VmxRead(GUEST_RSP);
     regs->rflags = VmxRead(GUEST_RFLAGS);
+}
+
+static UINT8 GetFixedMtrrTypeForLow1Mb(UINT64 phys_addr) {
+    UINT32 msr_id = 0;
+    UINT64 offset = 0;
+    UINT64 step = 0;
+
+    if (phys_addr < 0x80000ULL) {
+        msr_id = MSR_IA32_MTRR_FIX64K_00000;
+        offset = phys_addr;
+        step = 0x10000ULL;
+    } else if (phys_addr < 0xA0000ULL) {
+        msr_id = MSR_IA32_MTRR_FIX16K_80000;
+        offset = phys_addr - 0x80000ULL;
+        step = 0x4000ULL;
+    } else if (phys_addr < 0xC0000ULL) {
+        msr_id = MSR_IA32_MTRR_FIX16K_A0000;
+        offset = phys_addr - 0xA0000ULL;
+        step = 0x4000ULL;
+    } else {
+        UINT64 rel = phys_addr - 0xC0000ULL;
+        msr_id = MSR_IA32_MTRR_FIX4K_C0000 + (UINT32)(rel / 0x8000ULL);
+        offset = rel % 0x8000ULL;
+        step = 0x1000ULL;
+    }
+
+    UINT64 msr_val = __readmsr(msr_id);
+    UINT32 byte_idx = (UINT32)(offset / step);
+    return (UINT8)((msr_val >> (byte_idx * 8)) & 0xFF);
+}
+
+static UINT8 ResolveMtrrTypeForPage(UINT64 phys_addr, const MTRR_RANGE* ranges, UINT32 range_count, UINT8 default_type, BOOLEAN mtrr_enabled, BOOLEAN fixed_enabled) {
+    if (!mtrr_enabled) return 0; // UC
+    if (phys_addr < 0x100000ULL && fixed_enabled) {
+        return GetFixedMtrrTypeForLow1Mb(phys_addr);
+    }
+
+    UINT8 resolved = 0xFF;
+    for (UINT32 i = 0; i < range_count; i++) {
+        if (!ranges[i].Valid) continue;
+        if ((phys_addr & ranges[i].Mask) == (ranges[i].Base & ranges[i].Mask)) {
+            if (ranges[i].Type == 0) return 0; // UC overrides all
+            if (resolved == 0xFF || ranges[i].Type == 4) {
+                resolved = ranges[i].Type;
+            }
+        }
+    }
+    return (resolved != 0xFF) ? resolved : default_type;
+}
+
+static void FreeEpt() {
+    if (g_Ept.PtLow2MbVa) {
+        MmFreeContiguousMemory(g_Ept.PtLow2MbVa);
+        g_Ept.PtLow2MbVa = nullptr;
+    }
+    if (g_Ept.PdPoolVa) {
+        MmFreeContiguousMemory(g_Ept.PdPoolVa);
+        g_Ept.PdPoolVa = nullptr;
+    }
+    if (g_Ept.PdptVa) {
+        MmFreeContiguousMemory(g_Ept.PdptVa);
+        g_Ept.PdptVa = nullptr;
+    }
+    if (g_Ept.Pml4Va) {
+        MmFreeContiguousMemory(g_Ept.Pml4Va);
+        g_Ept.Pml4Va = nullptr;
+    }
+    g_Ept.Active = FALSE;
+    g_Ept.Eptp = 0;
+}
+
+static BOOLEAN InitializeIdentityEpt() {
+    UINT64 ept_cap = __readmsr(MSR_IA32_VMX_EPT_VPID_CAP);
+    if ((ept_cap & (1ULL << 6)) == 0 || (ept_cap & (1ULL << 16)) == 0) {
+        return FALSE; // Requires 4-level page-walk and 2MB EPT pages
+    }
+
+    PHYSICAL_ADDRESS low = { 0 }, high = { 0 }, boundary = { 0 };
+    high.QuadPart = -1;
+
+    g_Ept.Pml4Va = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
+    g_Ept.PdptVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
+    g_Ept.PdPoolVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE * EPT_PD_COUNT, low, high, boundary, MmCached);
+    g_Ept.PtLow2MbVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
+
+    if (!g_Ept.Pml4Va || !g_Ept.PdptVa || !g_Ept.PdPoolVa || !g_Ept.PtLow2MbVa) {
+        FreeEpt();
+        return FALSE;
+    }
+
+    RtlZeroMemory(g_Ept.Pml4Va, PAGE_SIZE);
+    RtlZeroMemory(g_Ept.PdptVa, PAGE_SIZE);
+    RtlZeroMemory(g_Ept.PdPoolVa, PAGE_SIZE * EPT_PD_COUNT);
+    RtlZeroMemory(g_Ept.PtLow2MbVa, PAGE_SIZE);
+
+    g_Ept.Pml4Pa = MmGetPhysicalAddress(g_Ept.Pml4Va).QuadPart;
+    g_Ept.PdptPa = MmGetPhysicalAddress(g_Ept.PdptVa).QuadPart;
+    g_Ept.PdPoolPa = MmGetPhysicalAddress(g_Ept.PdPoolVa).QuadPart;
+    g_Ept.PtLow2MbPa = MmGetPhysicalAddress(g_Ept.PtLow2MbVa).QuadPart;
+
+    // Parse system MTRRs
+    UINT64 mtrr_cap = __readmsr(MSR_IA32_MTRRCAP);
+    UINT32 var_count = (UINT32)(mtrr_cap & 0xFF);
+    if (var_count > 32) var_count = 32;
+
+    UINT64 def_type_msr = __readmsr(MSR_IA32_MTRR_DEF_TYPE);
+    UINT8 default_type = (UINT8)(def_type_msr & 0xFF);
+    BOOLEAN mtrr_enabled = (def_type_msr & (1ULL << 11)) != 0;
+    BOOLEAN fixed_enabled = (def_type_msr & (1ULL << 10)) != 0;
+
+    MTRR_RANGE ranges[32] = { 0 };
+    for (UINT32 i = 0; i < var_count; i++) {
+        UINT64 phys_base = __readmsr(MSR_IA32_MTRR_PHYSBASE0 + i * 2);
+        UINT64 phys_mask = __readmsr(MSR_IA32_MTRR_PHYSMASK0 + i * 2);
+        ranges[i].Base = phys_base & EPT_PHYS_MASK;
+        ranges[i].Mask = phys_mask & EPT_PHYS_MASK;
+        ranges[i].Type = (UINT8)(phys_base & 0xFF);
+        ranges[i].Valid = (phys_mask & (1ULL << 11)) != 0;
+    }
+
+    // PML4[0] -> PDPT (covers 0 .. 512 GB)
+    g_Ept.Pml4Va[0] = (g_Ept.PdptPa & EPT_PHYS_MASK) | EPT_RWX;
+
+    // Populate first 2 MB using 512 x 4KB pages so low MMIO/VGA regions match Fixed MTRRs
+    for (UINT32 p = 0; p < 512; p++) {
+        UINT64 gpa = (UINT64)p * PAGE_SIZE;
+        UINT8 mem_type = ResolveMtrrTypeForPage(gpa, ranges, var_count, default_type, mtrr_enabled, fixed_enabled);
+        g_Ept.PtLow2MbVa[p] = (gpa & EPT_PHYS_MASK) | ((UINT64)mem_type << EPT_MEMTYPE_SHIFT) | EPT_RWX;
+    }
+
+    // Populate 512 x 1 GB PDPT entries and 512 x 512 2 MB Large-Page PD entries
+    for (UINT32 gb = 0; gb < EPT_PD_COUNT; gb++) {
+        UINT64 pd_pa = g_Ept.PdPoolPa + ((UINT64)gb * PAGE_SIZE);
+        UINT64* pd_va = (UINT64*)((UINT8*)g_Ept.PdPoolVa + ((UINT64)gb * PAGE_SIZE));
+        g_Ept.PdptVa[gb] = (pd_pa & EPT_PHYS_MASK) | EPT_RWX;
+
+        for (UINT32 mb2 = 0; mb2 < 512; mb2++) {
+            if (gb == 0 && mb2 == 0) {
+                pd_va[0] = (g_Ept.PtLow2MbPa & EPT_PHYS_MASK) | EPT_RWX;
+                continue;
+            }
+            UINT64 gpa = ((UINT64)gb << 30) | ((UINT64)mb2 << 21);
+            UINT8 mem_type = ResolveMtrrTypeForPage(gpa, ranges, var_count, default_type, mtrr_enabled, fixed_enabled);
+            pd_va[mb2] = (gpa & EPT_PHYS_MASK) | ((UINT64)mem_type << EPT_MEMTYPE_SHIFT) | EPT_LARGE_PAGE | EPT_RWX;
+        }
+    }
+
+    UINT64 mem_type_bits = (ept_cap & (1ULL << 14)) ? 6ULL : 0ULL; // WB if supported, else UC
+    g_Ept.Eptp = (g_Ept.Pml4Pa & EPT_PHYS_MASK) | (3ULL << 3) | mem_type_bits;
+    g_Ept.Active = TRUE;
+    return TRUE;
 }
 
 static UINT32 AdjustControls(UINT32 desired, ULONG msr_id) {
@@ -127,13 +298,14 @@ static BOOLEAN IsVmxSupported() {
     return TRUE;
 }
 
-static void SetupVmcs(VCPU_DATA* vcpu) {
+static void SetupVmcs(VCPU_DATA* vcpu, ULONG cpu_index) {
     UINT64 basic = __readmsr(MSR_IA32_VMX_BASIC);
     BOOLEAN use_true = ((basic >> 55) & 1) != 0;
 
     UINT32 pin_ctl = AdjustControls(0, use_true ? MSR_IA32_VMX_TRUE_PINBASED : MSR_IA32_VMX_PINBASED_CTLS);
     UINT32 proc_ctl = AdjustControls((1U << 28) | (1U << 31), use_true ? MSR_IA32_VMX_TRUE_PROCBASED : MSR_IA32_VMX_PROCBASED_CTLS);
-    UINT32 proc_ctl2 = AdjustControls((1U << 3) | (1U << 12) | (1U << 20), MSR_IA32_VMX_PROCBASED_CTLS2);
+    UINT32 desired_proc2 = (1U << 1) | (1U << 3) | (1U << 12) | (1U << 20); // Bit 1 = Enable EPT
+    UINT32 proc_ctl2 = AdjustControls(desired_proc2, MSR_IA32_VMX_PROCBASED_CTLS2);
     UINT32 exit_ctl = AdjustControls((1U << 9) | (1U << 15), use_true ? MSR_IA32_VMX_TRUE_EXIT : MSR_IA32_VMX_EXIT_CTLS);
     UINT32 entry_ctl = AdjustControls(1U << 9, use_true ? MSR_IA32_VMX_TRUE_ENTRY : MSR_IA32_VMX_ENTRY_CTLS);
 
@@ -144,7 +316,12 @@ static void SetupVmcs(VCPU_DATA* vcpu) {
     VmxWrite(VM_ENTRY_CONTROLS, entry_ctl);
     VmxWrite(MSR_BITMAP, vcpu->MsrBitmapPa);
     VmxWrite(XSS_EXITING_BITMAP, vcpu->XssBitmapPa);
+    VmxWrite(EPT_POINTER, g_Ept.Eptp);
     VmxWrite(VMCS_LINK_POINTER, ~0ULL);
+
+    if (proc_ctl2 & (1U << 5)) {
+        VmxWrite(VIRTUAL_PROCESSOR_ID, (UINT16)(cpu_index + 1));
+    }
 
     DESCRIPTOR_TABLE_REG gdtr = { 0 }, idtr = { 0 };
     AsmSgdt(&gdtr);
@@ -234,7 +411,7 @@ static void SetupVmcs(VCPU_DATA* vcpu) {
     VmxWrite(HOST_RIP, (UINT64)AsmVmExitHandler);
 }
 
-static BOOLEAN VirtualizeCurrentCpu(VCPU_DATA* vcpu) {
+static BOOLEAN VirtualizeCurrentCpu(VCPU_DATA* vcpu, ULONG cpu_index) {
     UINT32 rev_id = (UINT32)(__readmsr(MSR_IA32_VMX_BASIC) & 0x7FFFFFFFULL);
 
     PHYSICAL_ADDRESS low = { 0 }, high = { 0 }, boundary = { 0 };
@@ -286,12 +463,15 @@ static BOOLEAN VirtualizeCurrentCpu(VCPU_DATA* vcpu) {
         return FALSE;
     }
 
-    SetupVmcs(vcpu);
+    SetupVmcs(vcpu, cpu_index);
     if (!AsmVmxLaunch()) {
         __vmx_off();
         KeLowerIrql(old_irql);
         return FALSE;
     }
+
+    INVEPT_DESCRIPTOR desc = { g_Ept.Eptp, 0 };
+    AsmInvept(1, &desc);
 
     vcpu->Virtualized = TRUE;
     KeLowerIrql(old_irql);
@@ -454,6 +634,11 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
             regs->rbx = 0x6E696854; // "Thin"
             regs->rcx = 0x522D5648; // "HV-R"
             regs->rdx = 0x31676E69; // "ing1"
+        } else if (leaf == HV_CPUID_TELEMETRY_LEAF) {
+            regs->rax = (UINT32)g_EptViolations;
+            regs->rbx = (UINT32)(g_Ept.Eptp & 0xFFFFFFFFULL);
+            regs->rcx = (UINT32)(g_Ept.Eptp >> 32);
+            regs->rdx = g_Ept.Active ? 0x45505434 : 0; // "EPT4"
         } else {
             int cpu_info[4] = { 0 };
             __cpuidex(cpu_info, (int)regs->rax, (int)regs->rcx);
@@ -536,6 +721,35 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
+    if (reason == 48) { // EPT Violation
+        InterlockedIncrement64(&g_EptViolations);
+        UINT64 gpa = VmxRead(GUEST_PHYSICAL_ADDRESS);
+        if (InterlockedCompareExchange64(&g_Telemetry.UnexpectedReason, 48, -1) == -1) {
+            g_Telemetry.UnexpectedQual = gpa;
+            g_Telemetry.UnexpectedRip = rip;
+        }
+        UINT16 cs = (UINT16)VmxRead(GUEST_CS_SELECTOR);
+        if ((cs & 3) == 0) {
+            return DevirtualizeCurrentExit(regs, rip);
+        }
+        InjectGp();
+        return TRUE;
+    }
+
+    if (reason == 49) { // EPT Misconfiguration
+        UINT64 gpa = VmxRead(GUEST_PHYSICAL_ADDRESS);
+        if (InterlockedCompareExchange64(&g_Telemetry.UnexpectedReason, 49, -1) == -1) {
+            g_Telemetry.UnexpectedQual = gpa;
+            g_Telemetry.UnexpectedRip = rip;
+        }
+        UINT16 cs = (UINT16)VmxRead(GUEST_CS_SELECTOR);
+        if ((cs & 3) == 0) {
+            return DevirtualizeCurrentExit(regs, rip);
+        }
+        InjectGp();
+        return TRUE;
+    }
+
     if (reason == 51) {
         unsigned int aux = 0;
         UINT64 tsc = __rdtscp(&aux);
@@ -555,15 +769,10 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    UINT32 cs = (UINT32)VmxRead(GUEST_CS_SELECTOR);
+    UINT16 cs = (UINT16)VmxRead(GUEST_CS_SELECTOR);
     if (InterlockedCompareExchange64(&g_Telemetry.UnexpectedReason, (LONG64)reason, -1) == -1) {
         g_Telemetry.UnexpectedQual = VmxRead(EXIT_QUALIFICATION);
         g_Telemetry.UnexpectedRip = rip;
-        g_Telemetry.UnexpectedCs = cs;
-        g_Telemetry.UnexpectedLen = (UINT32)len;
-        if ((cs & 3) == 0 && rip >= 0xFFFF800000000000ULL && MmIsAddressValid((PVOID)rip)) {
-            RtlCopyMemory(g_Telemetry.InstrBytes, (PVOID)rip, 16);
-        }
     }
 
     if ((cs & 3) == 0) {
@@ -590,11 +799,10 @@ static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
     if (stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_THINHV_TELEMETRY) {
         if (stack->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(HV_TELEMETRY_DATA)) {
-            g_Telemetry.AsmExitCount = g_AsmExitCount;
-            g_Telemetry.AsmLastReason = g_AsmLastReason;
-            g_Telemetry.AsmLastQual = g_AsmLastQual;
-            g_Telemetry.AsmLastRip = g_AsmLastRip;
-            g_Telemetry.AsmStage = g_AsmStage;
+            g_Telemetry.ExitCount = g_ExitCount;
+            g_Telemetry.EptViolations = g_EptViolations;
+            g_Telemetry.Eptp = g_Ept.Eptp;
+            g_Telemetry.EptActive = g_Ept.Active ? 1 : 0;
             ULONG active = 0;
             if (g_Vcpus) {
                 for (ULONG i = 0; i < g_CpuCount; i++) {
@@ -668,6 +876,7 @@ static NTSTATUS CaptureSystemCr3() {
 
 static void DriverUnload(PDRIVER_OBJECT DriverObject) {
     FreeAllVcpus();
+    FreeEpt();
     UNICODE_STRING sym_name = RTL_CONSTANT_STRING(L"\\DosDevices\\ThinHypervisor");
     IoDeleteSymbolicLink(&sym_name);
     if (DriverObject->DeviceObject) {
@@ -691,16 +900,22 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
         return status;
     }
 
+    if (!InitializeIdentityEpt()) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     UNICODE_STRING dev_name = RTL_CONSTANT_STRING(L"\\Device\\ThinHypervisor");
     UNICODE_STRING sym_name = RTL_CONSTANT_STRING(L"\\DosDevices\\ThinHypervisor");
     PDEVICE_OBJECT dev_obj = nullptr;
     status = IoCreateDevice(DriverObject, 0, &dev_name, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &dev_obj);
     if (!NT_SUCCESS(status)) {
+        FreeEpt();
         return status;
     }
     status = IoCreateSymbolicLink(&sym_name, &dev_name);
     if (!NT_SUCCESS(status)) {
         IoDeleteDevice(dev_obj);
+        FreeEpt();
         return status;
     }
 
@@ -713,12 +928,12 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     if (!g_Vcpus) {
         IoDeleteSymbolicLink(&sym_name);
         IoDeleteDevice(dev_obj);
+        FreeEpt();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     RtlZeroMemory(g_Vcpus, sizeof(VCPU_DATA) * g_CpuCount);
 
-    ULONG count_to_run = (g_TargetCpuCount < g_CpuCount) ? g_TargetCpuCount : g_CpuCount;
-    for (ULONG i = 0; i < count_to_run; i++) {
+    for (ULONG i = 0; i < g_CpuCount; i++) {
         PROCESSOR_NUMBER proc_num = { 0 };
         GROUP_AFFINITY aff = { 0 }, old_aff = { 0 };
         KeGetProcessorNumberFromIndex(i, &proc_num);
@@ -726,13 +941,14 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
         aff.Mask = 1ULL << proc_num.Number;
         KeSetSystemGroupAffinityThread(&aff, &old_aff);
 
-        BOOLEAN ok = VirtualizeCurrentCpu(&g_Vcpus[i]);
+        BOOLEAN ok = VirtualizeCurrentCpu(&g_Vcpus[i], i);
         KeRevertToUserGroupAffinityThread(&old_aff);
 
         if (!ok) {
             FreeAllVcpus();
             IoDeleteSymbolicLink(&sym_name);
             IoDeleteDevice(dev_obj);
+            FreeEpt();
             return STATUS_HV_OPERATION_FAILED;
         }
     }

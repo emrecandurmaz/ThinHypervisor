@@ -11,28 +11,24 @@ def read_ioctl_telemetry(k32):
     h = k32.CreateFileW("\\\\.\\ThinHypervisor", GENERIC_READ, 3, None, OPEN_EXISTING, 0, None)
     if h in (-1, 0, 0xFFFFFFFFFFFFFFFF):
         return None
-    buf = ctypes.create_string_buffer(104)
+    buf = ctypes.create_string_buffer(64)
     returned = ctypes.c_uint32(0)
-    ok = k32.DeviceIoControl(h, IOCTL_THINHV_TELEMETRY, None, 0, buf, 104, ctypes.byref(returned), None)
+    ok = k32.DeviceIoControl(h, IOCTL_THINHV_TELEMETRY, None, 0, buf, 64, ctypes.byref(returned), None)
     k32.CloseHandle(h)
-    if not ok or returned.value < 104:
+    if not ok or returned.value < 64:
         return None
-    vals = struct.unpack("<qQQQQqQQIIQII16s", buf.raw[:104])
+    vals = struct.unpack("<qqqQQQIIII", buf.raw[:64])
     return {
-        "asm_exits": vals[0],
-        "asm_reason": vals[1] & 0xFFFF,
-        "asm_qual": vals[2],
-        "asm_rip": vals[3],
-        "asm_stage": vals[4],
-        "unexp_reason": vals[5],
-        "unexp_qual": vals[6],
-        "unexp_rip": vals[7],
-        "unexp_cs": vals[8],
-        "unexp_len": vals[9],
-        "vmr_err": vals[10],
-        "virt_cpus": vals[11],
-        "total_cpus": vals[12],
-        "bytes": vals[13].hex(" ")
+        "exits": vals[0],
+        "ept_violations": vals[1],
+        "unexp_reason": vals[2],
+        "unexp_qual": vals[3],
+        "unexp_rip": vals[4],
+        "eptp": vals[5],
+        "ept_active": vals[6],
+        "virt_cpus": vals[7],
+        "total_cpus": vals[8],
+        "vmr_err": vals[9],
     }
 
 def query_hv(seconds=10):
@@ -57,36 +53,42 @@ def query_hv(seconds=10):
     fn_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32))
     fn = fn_type(mem)
 
-    # Pin to CPU 0 once to verify Ring -1 signature, then move to native CPU 1!
-    k32.SetThreadAffinityMask(k32.GetCurrentThread(), 1)
-    out_buf = (ctypes.c_uint32 * 4)()
-    fn(None, 0x13371337, out_buf)
-    sig = struct.pack("<III", out_buf[1], out_buf[2], out_buf[3])
+    tel0 = read_ioctl_telemetry(k32)
+    cpu_count = tel0["total_cpus"] if tel0 else 1
 
-    k32.SetThreadAffinityMask(k32.GetCurrentThread(), 2)
-    print(f"[0.0s] CPU0 Imza={sig.decode(errors='ignore')} | Izleme CPU 1 uzerinden baslatildi.", flush=True)
+    for sec in range(seconds):
+        active_cores = 0
+        total_exits = 0
+        ept_tag = ""
+        eptp_val = 0
 
-    ticks = int(seconds * 50) # 20ms interval
-    last_printed = ""
-    for i in range(ticks):
+        for cpu in range(cpu_count):
+            k32.SetThreadAffinityMask(k32.GetCurrentThread(), 1 << cpu)
+            out_buf = (ctypes.c_uint32 * 4)()
+            fn(None, 0x13371337, out_buf)
+            sig = struct.pack("<III", out_buf[1], out_buf[2], out_buf[3])
+            if sig == b"ThinHV-Ring1":
+                active_cores += 1
+                total_exits = out_buf[0]
+                ept_buf = (ctypes.c_uint32 * 4)()
+                fn(None, 0x13371338, ept_buf)
+                ept_tag = struct.pack("<I", ept_buf[3]).decode(errors="ignore")
+                eptp_val = (ept_buf[2] << 32) | ept_buf[1]
+
         tel = read_ioctl_telemetry(k32)
-        if tel is None:
-            print(f"[{i*0.02:.2f}s] Hipervizor aygiti kapali.", flush=True)
-            break
-
-        line = (
-            f"[{i*0.02:.2f}s] Stage={tel['asm_stage']} | AsmExits={tel['asm_exits']} | "
-            f"LastReason={tel['asm_reason']} | Unexp={tel['unexp_reason']} | "
-            f"RIP=0x{tel['asm_rip']:016X} | VirtCpus={tel['virt_cpus']}"
-        )
-        is_event = (tel["asm_reason"] != 10) or (tel["unexp_reason"] != -1) or (tel["virt_cpus"] == 0)
-        if is_event and line != last_printed:
-            last_printed = line
-            print(f"[!] OLAY -> {line} | Qual=0x{tel['asm_qual']:X} | Bytes=[{tel['bytes']}]", flush=True)
-        elif i % 50 == 0:
-            print(line, flush=True)
-
-        time.sleep(0.02)
+        if active_cores > 0:
+            v_cpus = tel["virt_cpus"] if tel else active_cores
+            ept_viol = tel["ept_violations"] if tel else 0
+            unexp = tel["unexp_reason"] if tel else -1
+            status = "Temiz" if (unexp == -1 and v_cpus == cpu_count) else f"Unexp={unexp}"
+            print(
+                f"[{sec}s] Cekirdekler={v_cpus}/{cpu_count} | {ept_tag} (EPTP=0x{eptp_val:016X}) | "
+                f"TotalExits={total_exits} | EptViol={ept_viol} | Status={status}",
+                flush=True
+            )
+        else:
+            print(f"[{sec}s] Hipervizor imzasi bulunamadi.", flush=True)
+        time.sleep(1.0)
 
 if __name__ == "__main__":
     sec = int(sys.argv[1]) if len(sys.argv) > 1 else 10
