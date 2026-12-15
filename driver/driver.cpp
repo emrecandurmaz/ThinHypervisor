@@ -239,7 +239,10 @@ static BOOLEAN VirtualizeCurrentCpu(VCPU_DATA* vcpu) {
     return TRUE;
 }
 
-static void HandleCrAccess(GUEST_REGS* regs) {
+static BOOLEAN HandleCrAccess(GUEST_REGS* regs) {
+    UINT16 cs = (UINT16)VmxRead(GUEST_CS_SELECTOR);
+    if ((cs & 3) != 0) return FALSE;
+
     UINT64 qual = VmxRead(EXIT_QUALIFICATION);
     UINT32 cr_num = (UINT32)(qual & 0xF);
     UINT32 access_type = (UINT32)((qual >> 4) & 0x3);
@@ -249,16 +252,20 @@ static void HandleCrAccess(GUEST_REGS* regs) {
     if (access_type == 0) {
         UINT64 val = (reg == 4) ? VmxRead(GUEST_RSP) : gpr[reg];
         if (cr_num == 0) {
+            if ((val & 1ULL) == 0 || (val & (1ULL << 31)) == 0) return FALSE;
             UINT64 fixed = (val | __readmsr(MSR_IA32_VMX_CR0_FIXED0)) & __readmsr(MSR_IA32_VMX_CR0_FIXED1);
             VmxWrite(GUEST_CR0, fixed);
             VmxWrite(CR0_READ_SHADOW, val);
         } else if (cr_num == 3) {
             VmxWrite(GUEST_CR3, val & ~(1ULL << 63));
         } else if (cr_num == 4) {
+            UINT64 cr4_f1 = __readmsr(MSR_IA32_VMX_CR4_FIXED1) | (1ULL << 13);
+            if ((val & ~cr4_f1) != 0 || (val & (1ULL << 5)) == 0) return FALSE;
             UINT64 fixed = (val | __readmsr(MSR_IA32_VMX_CR4_FIXED0)) & __readmsr(MSR_IA32_VMX_CR4_FIXED1);
             VmxWrite(GUEST_CR4, fixed);
             VmxWrite(CR4_READ_SHADOW, val & ~(1ULL << 13));
         } else if (cr_num == 8) {
+            if (val > 0xFULL) return FALSE;
             __writecr8(val);
         }
     } else if (access_type == 1) {
@@ -274,6 +281,31 @@ static void HandleCrAccess(GUEST_REGS* regs) {
         UINT64 cr0 = VmxRead(GUEST_CR0) & ~(1ULL << 3);
         VmxWrite(GUEST_CR0, cr0);
         VmxWrite(CR0_READ_SHADOW, cr0);
+    }
+    return TRUE;
+}
+
+static BOOLEAN SafeRdmsr(ULONG msr, UINT64* out_val) {
+    if ((msr >= 0x40000000 && msr <= 0x4000FFFF) || (msr >= 0x480 && msr <= 0x493)) {
+        return FALSE;
+    }
+    __try {
+        *out_val = __readmsr(msr);
+        return TRUE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return FALSE;
+    }
+}
+
+static BOOLEAN SafeWrmsr(ULONG msr, UINT64 val) {
+    if ((msr >= 0x40000000 && msr <= 0x4000FFFF) || (msr >= 0x480 && msr <= 0x493)) {
+        return FALSE;
+    }
+    __try {
+        __writemsr(msr, val);
+        return TRUE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return FALSE;
     }
 }
 
@@ -291,8 +323,12 @@ static BOOLEAN HandleXsetbv(GUEST_REGS* regs) {
     if ((val & 1ULL) == 0) return FALSE;
     if ((val & 4ULL) && !(val & 2ULL)) return FALSE;
 
-    _xsetbv(0, val);
-    return TRUE;
+    __try {
+        _xsetbv(0, val);
+        return TRUE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return FALSE;
+    }
 }
 
 extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
@@ -343,7 +379,10 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
     }
 
     if (reason == 28) { // MOV CR
-        HandleCrAccess(regs);
+        if (!HandleCrAccess(regs)) {
+            InjectGp();
+            return TRUE;
+        }
         VmxWrite(GUEST_RIP, rip + len);
         return TRUE;
     }
@@ -353,11 +392,9 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         UINT64 val = 0;
         if (msr == MSR_IA32_FS_BASE) val = VmxRead(GUEST_FS_BASE);
         else if (msr == MSR_IA32_GS_BASE) val = VmxRead(GUEST_GS_BASE);
-        else if ((msr >= 0x40000000 && msr <= 0x4000FFFF) || (msr >= 0x480 && msr <= 0x493)) {
+        else if (!SafeRdmsr(msr, &val)) {
             InjectGp();
             return TRUE;
-        } else {
-            val = __readmsr(msr);
         }
         regs->rax = (UINT32)(val & 0xFFFFFFFFULL);
         regs->rdx = (UINT32)(val >> 32);
@@ -370,11 +407,9 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         UINT64 val = ((regs->rdx & 0xFFFFFFFFULL) << 32) | (regs->rax & 0xFFFFFFFFULL);
         if (msr == MSR_IA32_FS_BASE) VmxWrite(GUEST_FS_BASE, val);
         else if (msr == MSR_IA32_GS_BASE) VmxWrite(GUEST_GS_BASE, val);
-        else if ((msr >= 0x40000000 && msr <= 0x4000FFFF) || (msr >= 0x480 && msr <= 0x493)) {
+        else if (!SafeWrmsr(msr, val)) {
             InjectGp();
             return TRUE;
-        } else {
-            __writemsr(msr, val);
         }
         VmxWrite(GUEST_RIP, rip + len);
         return TRUE;
@@ -389,7 +424,6 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    // Lock-free telemetry capture without calling vmxoff from Ring 3 guest stack
     if (InterlockedCompareExchange64(&g_FirstUnexpectedReason, (LONG64)reason, -1) == -1) {
         g_FirstUnexpectedQual = VmxRead(EXIT_QUALIFICATION);
         g_FirstUnexpectedRip = rip;
@@ -464,6 +498,6 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
         }
     }
 
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "[ThinHypervisor] v7 Active on %lu vCPUs.\n", g_CpuCount);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "[ThinHypervisor] v8 Active on %lu vCPUs.\n", g_CpuCount);
     return STATUS_SUCCESS;
 }

@@ -86,7 +86,6 @@ AsmVmxLaunch PROC
 
     vmlaunch
 
-    ; VMLAUNCH failed if execution reaches here
     popfq
     pop r15
     pop r14
@@ -114,7 +113,7 @@ guest_resume:
 AsmVmxLaunch ENDP
 
 AsmVmExitHandler PROC
-    sub rsp, 10h            ; Reserve space for rip and rflags
+    sub rsp, 10h
     push r15
     push r14
     push r13
@@ -132,7 +131,7 @@ AsmVmExitHandler PROC
     push rcx
     push rax
 
-    sub rsp, 60h            ; Save volatile XMM0-XMM5 (16-byte aligned)
+    sub rsp, 60h
     movaps [rsp + 00h], xmm0
     movaps [rsp + 10h], xmm1
     movaps [rsp + 20h], xmm2
@@ -140,8 +139,8 @@ AsmVmExitHandler PROC
     movaps [rsp + 40h], xmm4
     movaps [rsp + 50h], xmm5
 
-    lea rcx, [rsp + 60h]    ; GUEST_REGS*
-    sub rsp, 20h            ; Shadow space
+    lea rcx, [rsp + 60h]
+    sub rsp, 20h
     call VmExitDispatch
     add rsp, 20h
 
@@ -160,7 +159,7 @@ AsmVmExitHandler PROC
     pop rcx
     pop rdx
     pop rbx
-    add rsp, 8              ; Skip rsp slot
+    add rsp, 8
     pop rbp
     pop rsi
     pop rdi
@@ -175,16 +174,21 @@ AsmVmExitHandler PROC
     add rsp, 10h
     vmresume
 
+vmresume_failed:
+    cli
+    hlt
+    jmp vmresume_failed
+
 devirtualize:
     vmxoff
 
-    mov rax, [rsp + 80h]    ; regs->rip
-    mov rdx, [rsp + 88h]    ; regs->rflags
-    mov rcx, [rsp + 20h]    ; regs->rsp
+    mov rax, [rsp + 80h]
+    mov rdx, [rsp + 88h]
+    mov rcx, [rsp + 20h]
     sub rcx, 10h
-    mov [rcx + 8], rax      ; Guest return RIP
-    mov [rcx], rdx          ; Guest RFLAGS
-    mov [rsp + 20h], rcx    ; Adjusted guest RSP
+    mov [rcx + 8], rax
+    mov [rcx], rdx
+    mov [rsp + 20h], rcx
 
     pop rax
     pop rcx
@@ -203,7 +207,7 @@ devirtualize:
     pop r14
     pop r15
 
-    mov rsp, [rsp - 60h]    ; Switch to adjusted guest RSP
+    mov rsp, [rsp - 60h]
     popfq
     ret
 AsmVmExitHandler ENDP
