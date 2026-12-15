@@ -203,8 +203,16 @@ devirtualize:
     vmread r9, r8
     mov r8, 6810h           ; GUEST_GS_BASE
     vmread r10, r8
+    mov r8, 6802h           ; GUEST_CR3
+    vmread r11, r8
 
     vmxoff
+
+    mov rax, cr3
+    cmp rax, r11
+    je skip_cr3_restore
+    mov cr3, r11
+skip_cr3_restore:
 
     mov ax, 2Bh
     mov ds, ax

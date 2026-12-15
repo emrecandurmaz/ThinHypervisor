@@ -1,15 +1,33 @@
 #include "hypervisor.h"
 
+#define IOCTL_THINHV_TELEMETRY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#pragma pack(push, 1)
+typedef struct _HV_TELEMETRY_DATA {
+    LONG64 ExitCount;
+    LONG64 UnexpectedReason;
+    UINT64 UnexpectedQual;
+    UINT64 UnexpectedRip;
+    UINT64 UnexpectedCr0;
+    UINT64 UnexpectedCr4;
+    UINT32 UnexpectedCs;
+    UINT32 UnexpectedLen;
+    UINT64 VmResumeError;
+    UINT64 VmResumeReason;
+    UINT32 VirtualizedCpus;
+    UINT32 TotalCpus;
+    UINT8  InstrBytes[16];
+} HV_TELEMETRY_DATA;
+#pragma pack(pop)
+
 static VCPU_DATA* g_Vcpus = nullptr;
 static ULONG g_CpuCount = 0;
+static ULONG g_TargetCpuCount = 1; // Isolate CPU 0 first so CPUs 1..N never freeze Windows
 static UINT64 g_SupportedXcr0 = 0;
 static UINT64 g_SystemCr3 = 0;
 
 static volatile LONG64 g_ExitCount = 0;
-static volatile LONG64 g_FirstUnexpectedReason = -1;
-static volatile UINT64 g_FirstUnexpectedQual = 0;
-static volatile UINT64 g_VmResumeError = 0;
-static volatile UINT64 g_VmResumeReason = 0;
+static HV_TELEMETRY_DATA g_Telemetry = { 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } };
 
 static UINT64 VmxRead(ULONG field) {
     size_t val = 0;
@@ -39,6 +57,10 @@ static void InjectUd() {
 }
 
 static BOOLEAN DevirtualizeCurrentExit(GUEST_REGS* regs, UINT64 target_rip) {
+    ULONG idx = KeGetCurrentProcessorNumberEx(nullptr);
+    if (g_Vcpus && idx < g_CpuCount) {
+        g_Vcpus[idx].Virtualized = FALSE;
+    }
     regs->rip = target_rip;
     regs->rsp = VmxRead(GUEST_RSP);
     regs->rflags = VmxRead(GUEST_RFLAGS);
@@ -46,8 +68,12 @@ static BOOLEAN DevirtualizeCurrentExit(GUEST_REGS* regs, UINT64 target_rip) {
 }
 
 extern "C" void OnVmResumeFailed(GUEST_REGS* regs) {
-    g_VmResumeError = VmxRead(VM_INSTRUCTION_ERROR);
-    g_VmResumeReason = VmxRead(VM_EXIT_REASON) & 0xFFFF;
+    ULONG idx = KeGetCurrentProcessorNumberEx(nullptr);
+    if (g_Vcpus && idx < g_CpuCount) {
+        g_Vcpus[idx].Virtualized = FALSE;
+    }
+    g_Telemetry.VmResumeError = VmxRead(VM_INSTRUCTION_ERROR);
+    g_Telemetry.VmResumeReason = VmxRead(VM_EXIT_REASON) & 0xFFFF;
     regs->rip = VmxRead(GUEST_RIP);
     regs->rsp = VmxRead(GUEST_RSP);
     regs->rflags = VmxRead(GUEST_RFLAGS);
@@ -421,10 +447,10 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
             regs->rcx = 0x522D5648; // "HV-R"
             regs->rdx = 0x31676E69; // "ing1"
         } else if (leaf == HV_CPUID_TELEMETRY_LEAF) {
-            regs->rax = (UINT32)g_FirstUnexpectedReason;
-            regs->rbx = (UINT32)g_FirstUnexpectedQual;
-            regs->rcx = (UINT32)g_VmResumeError;
-            regs->rdx = (UINT32)g_VmResumeReason;
+            regs->rax = (UINT32)g_Telemetry.UnexpectedReason;
+            regs->rbx = (UINT32)g_Telemetry.UnexpectedQual;
+            regs->rcx = (UINT32)g_Telemetry.VmResumeError;
+            regs->rdx = (UINT32)g_Telemetry.VmResumeReason;
         } else {
             int cpu_info[4] = { 0 };
             __cpuidex(cpu_info, (int)regs->rax, (int)regs->rcx);
@@ -526,14 +552,67 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (InterlockedCompareExchange64(&g_FirstUnexpectedReason, (LONG64)reason, -1) == -1) {
-        g_FirstUnexpectedQual = VmxRead(EXIT_QUALIFICATION);
+    // Unexpected exit: capture full diagnostic snapshot and fail-open safely!
+    UINT32 cs = (UINT32)VmxRead(GUEST_CS_SELECTOR);
+    if (InterlockedCompareExchange64(&g_Telemetry.UnexpectedReason, (LONG64)reason, -1) == -1) {
+        g_Telemetry.UnexpectedQual = VmxRead(EXIT_QUALIFICATION);
+        g_Telemetry.UnexpectedRip = rip;
+        g_Telemetry.UnexpectedCr0 = VmxRead(GUEST_CR0);
+        g_Telemetry.UnexpectedCr4 = VmxRead(GUEST_CR4);
+        g_Telemetry.UnexpectedCs = cs;
+        g_Telemetry.UnexpectedLen = (UINT32)len;
+        if ((cs & 3) == 0 && rip >= 0xFFFF800000000000ULL && MmIsAddressValid((PVOID)rip)) {
+            RtlCopyMemory(g_Telemetry.InstrBytes, (PVOID)rip, 16);
+        }
     }
 
-    if (len > 0 && len <= 15) {
-        AdvanceGuestRip(rip, len);
+    if ((cs & 3) == 0) {
+        // Ring 0: safely devirtualize CPU 0 at exact RIP (CR3 restored cleanly in assembly)
+        return DevirtualizeCurrentExit(regs, rip);
     }
+
+    // Ring 3: inject #UD instead of executing vmxoff on user stack
+    InjectUd();
     return TRUE;
+}
+
+static NTSTATUS DispatchCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    UNREFERENCED_PARAMETER(DeviceObject);
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    UNREFERENCED_PARAMETER(DeviceObject);
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG info = 0;
+
+    if (stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_THINHV_TELEMETRY) {
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(HV_TELEMETRY_DATA)) {
+            g_Telemetry.ExitCount = g_ExitCount;
+            ULONG active = 0;
+            if (g_Vcpus) {
+                for (ULONG i = 0; i < g_CpuCount; i++) {
+                    if (g_Vcpus[i].Virtualized) active++;
+                }
+            }
+            g_Telemetry.VirtualizedCpus = active;
+            g_Telemetry.TotalCpus = g_CpuCount;
+            RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &g_Telemetry, sizeof(HV_TELEMETRY_DATA));
+            status = STATUS_SUCCESS;
+            info = sizeof(HV_TELEMETRY_DATA);
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+    }
+
+    Irp->IoStatus.Status = status;
+    Irp->IoStatus.Information = info;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return status;
 }
 
 static void FreeAllVcpus() {
@@ -586,16 +665,20 @@ static NTSTATUS CaptureSystemCr3() {
 }
 
 static void DriverUnload(PDRIVER_OBJECT DriverObject) {
-    UNREFERENCED_PARAMETER(DriverObject);
     FreeAllVcpus();
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-        "[ThinHypervisor] Unloaded. Exits=%lld FirstUnexp=%lld Qual=0x%llX VmResumeErr=%llu\n",
-        g_ExitCount, g_FirstUnexpectedReason, g_FirstUnexpectedQual, g_VmResumeError);
+    UNICODE_STRING sym_name = RTL_CONSTANT_STRING(L"\\DosDevices\\ThinHypervisor");
+    IoDeleteSymbolicLink(&sym_name);
+    if (DriverObject->DeviceObject) {
+        IoDeleteDevice(DriverObject->DeviceObject);
+    }
 }
 
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     UNREFERENCED_PARAMETER(RegistryPath);
     DriverObject->DriverUnload = DriverUnload;
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = DispatchCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = DispatchCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DispatchDeviceControl;
 
     if (!IsVmxSupported()) {
         return STATUS_NOT_SUPPORTED;
@@ -606,16 +689,34 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
         return status;
     }
 
+    UNICODE_STRING dev_name = RTL_CONSTANT_STRING(L"\\Device\\ThinHypervisor");
+    UNICODE_STRING sym_name = RTL_CONSTANT_STRING(L"\\DosDevices\\ThinHypervisor");
+    PDEVICE_OBJECT dev_obj = nullptr;
+    status = IoCreateDevice(DriverObject, 0, &dev_name, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &dev_obj);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = IoCreateSymbolicLink(&sym_name, &dev_name);
+    if (!NT_SUCCESS(status)) {
+        IoDeleteDevice(dev_obj);
+        return status;
+    }
+
     int cpu_info[4] = { 0 };
     __cpuidex(cpu_info, 0x0D, 0);
     g_SupportedXcr0 = ((UINT64)(UINT32)cpu_info[3] << 32) | (UINT32)cpu_info[0];
 
     g_CpuCount = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
     g_Vcpus = (VCPU_DATA*)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VCPU_DATA) * g_CpuCount, 'vHyT');
-    if (!g_Vcpus) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!g_Vcpus) {
+        IoDeleteSymbolicLink(&sym_name);
+        IoDeleteDevice(dev_obj);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     RtlZeroMemory(g_Vcpus, sizeof(VCPU_DATA) * g_CpuCount);
 
-    for (ULONG i = 0; i < g_CpuCount; i++) {
+    ULONG count_to_run = (g_TargetCpuCount < g_CpuCount) ? g_TargetCpuCount : g_CpuCount;
+    for (ULONG i = 0; i < count_to_run; i++) {
         PROCESSOR_NUMBER proc_num = { 0 };
         GROUP_AFFINITY aff = { 0 }, old_aff = { 0 };
         KeGetProcessorNumberFromIndex(i, &proc_num);
@@ -628,6 +729,8 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
 
         if (!ok) {
             FreeAllVcpus();
+            IoDeleteSymbolicLink(&sym_name);
+            IoDeleteDevice(dev_obj);
             return STATUS_HV_OPERATION_FAILED;
         }
     }
