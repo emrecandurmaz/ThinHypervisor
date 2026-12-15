@@ -338,10 +338,15 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
 
     InterlockedIncrement64(&g_ExitCount);
 
-    if (reason == 0) { // Exception or NMI -> re-inject directly into Guest
+    if (reason == 0) { // Exception or NMI -> clear NMI-blocking bit and mask reserved bit 12 before re-injection
         UINT32 intr_info = (UINT32)VmxRead(VM_EXIT_INTR_INFO);
-        VmxWrite(VM_ENTRY_INTR_INFO_FIELD, intr_info);
-        if (intr_info & (1U << 11)) {
+        UINT32 entry_intr = intr_info & 0x80000FFFU;
+        if (((entry_intr >> 8) & 0x7) == 2) {
+            UINT64 intr_state = VmxRead(GUEST_INTERRUPTIBILITY_INFO);
+            VmxWrite(GUEST_INTERRUPTIBILITY_INFO, intr_state & ~(1ULL << 3));
+        }
+        VmxWrite(VM_ENTRY_INTR_INFO_FIELD, entry_intr);
+        if (entry_intr & (1U << 11)) {
             VmxWrite(VM_ENTRY_EXCEPTION_ERROR_CODE, VmxRead(VM_EXIT_INTR_ERROR_CODE));
         }
         return TRUE;
