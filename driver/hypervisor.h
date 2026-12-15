@@ -80,6 +80,8 @@ enum VMCS_FIELDS : ULONG {
     GUEST_GS_AR_BYTES             = 0x481E,
     GUEST_LDTR_AR_BYTES           = 0x4820,
     GUEST_TR_AR_BYTES             = 0x4822,
+    GUEST_INTERRUPTIBILITY_INFO   = 0x4824,
+    GUEST_ACTIVITY_STATE          = 0x4826,
     GUEST_SYSENTER_CS             = 0x482A,
     HOST_SYSENTER_CS              = 0x4C00,
     CR0_GUEST_HOST_MASK           = 0x6000,
