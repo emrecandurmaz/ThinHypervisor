@@ -1,4 +1,5 @@
 EXTERN VmExitDispatch : PROC
+EXTERN OnVmResumeFailed : PROC
 
 .code
 
@@ -174,10 +175,29 @@ AsmVmExitHandler PROC
     add rsp, 10h
     vmresume
 
-vmresume_failed:
-    cli
-    hlt
-    jmp vmresume_failed
+    ; VMRESUME failed: restore stack pointer to GUEST_REGS and safely fail-open via VMXOFF
+    sub rsp, 90h
+    mov [rsp + 00h], rax
+    mov [rsp + 08h], rcx
+    mov [rsp + 10h], rdx
+    mov [rsp + 18h], rbx
+    mov [rsp + 28h], rbp
+    mov [rsp + 30h], rsi
+    mov [rsp + 38h], rdi
+    mov [rsp + 40h], r8
+    mov [rsp + 48h], r9
+    mov [rsp + 50h], r10
+    mov [rsp + 58h], r11
+    mov [rsp + 60h], r12
+    mov [rsp + 68h], r13
+    mov [rsp + 70h], r14
+    mov [rsp + 78h], r15
+
+    mov rcx, rsp
+    sub rsp, 20h
+    call OnVmResumeFailed
+    add rsp, 20h
+    jmp devirtualize
 
 devirtualize:
     vmxoff

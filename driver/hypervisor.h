@@ -57,6 +57,7 @@ enum VMCS_FIELDS : ULONG {
     VM_ENTRY_INTR_INFO_FIELD      = 0x4016,
     VM_ENTRY_EXCEPTION_ERROR_CODE = 0x4018,
     SECONDARY_VM_EXEC_CTRL        = 0x401E,
+    VM_INSTRUCTION_ERROR          = 0x4400,
     VM_EXIT_REASON                = 0x4402,
     VM_EXIT_INTR_INFO             = 0x4404,
     VM_EXIT_INSTRUCTION_LEN       = 0x440C,
@@ -160,4 +161,5 @@ extern "C" {
     void AsmSidt(DESCRIPTOR_TABLE_REG* idtr);
     UINT32 AsmLoadAccessRights(UINT16 selector);
     BOOLEAN VmExitDispatch(GUEST_REGS* regs);
+    void OnVmResumeFailed(GUEST_REGS* regs);
 }
