@@ -3,6 +3,13 @@
 static VCPU_DATA* g_Vcpus = nullptr;
 static ULONG g_CpuCount = 0;
 
+static volatile LONG64 g_ExitCount = 0;
+static volatile LONG64 g_FirstUnexpectedReason = -1;
+static volatile UINT64 g_FirstUnexpectedQual = 0;
+static volatile UINT64 g_FirstUnexpectedRip = 0;
+static volatile UINT64 g_LastExitReason = 0;
+static volatile UINT64 g_LastExitRip = 0;
+
 static UINT64 VmxRead(ULONG field) {
     size_t val = 0;
     __vmx_vmread(field, &val);
@@ -16,6 +23,10 @@ static void VmxWrite(ULONG field, UINT64 val) {
 static void InjectGp() {
     VmxWrite(VM_ENTRY_INTR_INFO_FIELD, 0x80000B0DULL);
     VmxWrite(VM_ENTRY_EXCEPTION_ERROR_CODE, 0);
+}
+
+static void InjectUd() {
+    VmxWrite(VM_ENTRY_INTR_INFO_FIELD, 0x80000306ULL);
 }
 
 static BOOLEAN DevirtualizeCurrentExit(GUEST_REGS* regs, UINT64 target_rip) {
@@ -149,7 +160,6 @@ static void SetupVmcs(VCPU_DATA* vcpu) {
     VmxWrite(GUEST_SYSENTER_ESP, __readmsr(MSR_IA32_SYSENTER_ESP));
     VmxWrite(GUEST_SYSENTER_EIP, __readmsr(MSR_IA32_SYSENTER_EIP));
 
-    // Intel SDM requirement: HOST FS/GS selectors must have RPL/TI=0; zeroing them avoids GS_BASE clobbering
     VmxWrite(HOST_ES_SELECTOR, 0);
     VmxWrite(HOST_CS_SELECTOR, cs & 0xF8);
     VmxWrite(HOST_SS_SELECTOR, ss & 0xF8);
@@ -267,30 +277,6 @@ static void HandleCrAccess(GUEST_REGS* regs) {
     }
 }
 
-static BOOLEAN SafeRdmsr(ULONG msr, UINT64* out_val) {
-    if ((msr >= 0x40000000 && msr <= 0x4000FFFF) || (msr >= 0x480 && msr <= 0x493)) {
-        return FALSE;
-    }
-    __try {
-        *out_val = __readmsr(msr);
-        return TRUE;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return FALSE;
-    }
-}
-
-static BOOLEAN SafeWrmsr(ULONG msr, UINT64 val) {
-    if ((msr >= 0x40000000 && msr <= 0x4000FFFF) || (msr >= 0x480 && msr <= 0x493)) {
-        return FALSE;
-    }
-    __try {
-        __writemsr(msr, val);
-        return TRUE;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return FALSE;
-    }
-}
-
 static BOOLEAN HandleXsetbv(GUEST_REGS* regs) {
     UINT16 cs = (UINT16)VmxRead(GUEST_CS_SELECTOR);
     if ((cs & 3) != 0) return FALSE;
@@ -314,12 +300,22 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
     UINT64 rip = VmxRead(GUEST_RIP);
     UINT64 len = VmxRead(VM_EXIT_INSTRUCTION_LEN);
 
+    InterlockedIncrement64(&g_ExitCount);
+    g_LastExitReason = reason;
+    g_LastExitRip = rip;
+
     if (reason == 10) { // CPUID
-        if ((UINT32)regs->rax == HV_CPUID_SIGNATURE_LEAF) {
-            regs->rax = 0x1;
+        UINT32 leaf = (UINT32)regs->rax;
+        if (leaf == HV_CPUID_SIGNATURE_LEAF) {
+            regs->rax = (UINT32)g_ExitCount;
             regs->rbx = 0x6E696854; // "Thin"
             regs->rcx = 0x522D5648; // "HV-R"
             regs->rdx = 0x31676E69; // "ing1"
+        } else if (leaf == HV_CPUID_TELEMETRY_LEAF) {
+            regs->rax = (UINT32)g_FirstUnexpectedReason;
+            regs->rbx = (UINT32)g_FirstUnexpectedQual;
+            regs->rcx = (UINT32)(g_FirstUnexpectedRip & 0xFFFFFFFFULL);
+            regs->rdx = (UINT32)(g_FirstUnexpectedRip >> 32);
         } else {
             int cpu_info[4] = { 0 };
             __cpuidex(cpu_info, (int)regs->rax, (int)regs->rcx);
@@ -340,11 +336,9 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
 
     if (reason == 18) { // VMCALL
         if (regs->rax == HV_VMCALL_DEVIRTUALIZE) {
-            ULONG idx = KeGetCurrentProcessorNumberEx(nullptr);
-            if (g_Vcpus && idx < g_CpuCount) g_Vcpus[idx].Virtualized = FALSE;
             return DevirtualizeCurrentExit(regs, rip + len);
         }
-        VmxWrite(VM_ENTRY_INTR_INFO_FIELD, 0x80000306ULL);
+        InjectUd();
         return TRUE;
     }
 
@@ -359,9 +353,11 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         UINT64 val = 0;
         if (msr == MSR_IA32_FS_BASE) val = VmxRead(GUEST_FS_BASE);
         else if (msr == MSR_IA32_GS_BASE) val = VmxRead(GUEST_GS_BASE);
-        else if (!SafeRdmsr(msr, &val)) {
+        else if ((msr >= 0x40000000 && msr <= 0x4000FFFF) || (msr >= 0x480 && msr <= 0x493)) {
             InjectGp();
             return TRUE;
+        } else {
+            val = __readmsr(msr);
         }
         regs->rax = (UINT32)(val & 0xFFFFFFFFULL);
         regs->rdx = (UINT32)(val >> 32);
@@ -374,9 +370,11 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         UINT64 val = ((regs->rdx & 0xFFFFFFFFULL) << 32) | (regs->rax & 0xFFFFFFFFULL);
         if (msr == MSR_IA32_FS_BASE) VmxWrite(GUEST_FS_BASE, val);
         else if (msr == MSR_IA32_GS_BASE) VmxWrite(GUEST_GS_BASE, val);
-        else if (!SafeWrmsr(msr, val)) {
+        else if ((msr >= 0x40000000 && msr <= 0x4000FFFF) || (msr >= 0x480 && msr <= 0x493)) {
             InjectGp();
             return TRUE;
+        } else {
+            __writemsr(msr, val);
         }
         VmxWrite(GUEST_RIP, rip + len);
         return TRUE;
@@ -391,11 +389,17 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    // Fail-safe: Unexpected VM-Exit -> log & cleanly devirtualize this vCPU instead of freezing OS
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "[ThinHypervisor] Unexpected VM-Exit reason %lu at RIP=0x%llX -> failing open.\n", reason, rip);
-    ULONG idx = KeGetCurrentProcessorNumberEx(nullptr);
-    if (g_Vcpus && idx < g_CpuCount) g_Vcpus[idx].Virtualized = FALSE;
-    return DevirtualizeCurrentExit(regs, rip);
+    // Lock-free telemetry capture without calling vmxoff from Ring 3 guest stack
+    if (InterlockedCompareExchange64(&g_FirstUnexpectedReason, (LONG64)reason, -1) == -1) {
+        g_FirstUnexpectedQual = VmxRead(EXIT_QUALIFICATION);
+        g_FirstUnexpectedRip = rip;
+    }
+    if (len > 0) {
+        VmxWrite(GUEST_RIP, rip + len);
+    } else {
+        InjectUd();
+    }
+    return TRUE;
 }
 
 static void FreeAllVcpus() {
@@ -408,9 +412,7 @@ static void FreeAllVcpus() {
             aff.Group = proc_num.Group;
             aff.Mask = 1ULL << proc_num.Number;
             KeSetSystemGroupAffinityThread(&aff, &old_aff);
-            if (g_Vcpus[i].Virtualized) {
-                AsmVmCall(HV_VMCALL_DEVIRTUALIZE);
-            }
+            AsmVmCall(HV_VMCALL_DEVIRTUALIZE);
             KeRevertToUserGroupAffinityThread(&old_aff);
             g_Vcpus[i].Virtualized = FALSE;
         }
@@ -427,7 +429,9 @@ static void FreeAllVcpus() {
 static void DriverUnload(PDRIVER_OBJECT DriverObject) {
     UNREFERENCED_PARAMETER(DriverObject);
     FreeAllVcpus();
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "[ThinHypervisor] Devirtualized and unloaded.\n");
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+        "[ThinHypervisor] Unloaded. TotalExits=%lld FirstUnexpected=%lld Qual=0x%llX UnexpRIP=0x%llX LastReason=%llu LastRIP=0x%llX\n",
+        g_ExitCount, g_FirstUnexpectedReason, g_FirstUnexpectedQual, g_FirstUnexpectedRip, g_LastExitReason, g_LastExitRip);
 }
 
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
@@ -460,6 +464,6 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
         }
     }
 
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "[ThinHypervisor] All %lu vCPUs running in Ring -1.\n", g_CpuCount);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "[ThinHypervisor] v7 Active on %lu vCPUs.\n", g_CpuCount);
     return STATUS_SUCCESS;
 }
