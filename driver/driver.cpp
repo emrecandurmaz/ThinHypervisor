@@ -383,9 +383,11 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 12) { // HLT
-        __halt();
+    if (reason == 12) { // HLT -> enter guest HLT activity state (1) with STI/MOV-SS blocking cleared
+        UINT64 intr_state = VmxRead(GUEST_INTERRUPTIBILITY_INFO);
+        VmxWrite(GUEST_INTERRUPTIBILITY_INFO, intr_state & ~0x3ULL);
         VmxWrite(GUEST_RIP, rip + len);
+        VmxWrite(GUEST_ACTIVITY_STATE, 1);
         return TRUE;
     }
 
