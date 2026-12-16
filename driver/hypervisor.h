@@ -5,6 +5,7 @@
 #define HV_CPUID_SIGNATURE_LEAF         0x13371337
 #define HV_CPUID_TELEMETRY_LEAF         0x13371338
 #define HV_VMCALL_DEVIRTUALIZE          0x13371338
+#define HV_AUTH_MAGIC                   0xCAFEBABE
 #define HOST_STACK_SIZE                 0x6000
 
 #define MSR_IA32_FEATURE_CONTROL        0x0000003A
@@ -55,6 +56,7 @@ enum VMCS_FIELDS {
     HOST_GS_SELECTOR                = 0x0C0A,
     HOST_TR_SELECTOR                = 0x0C0C,
     MSR_BITMAP                      = 0x2004,
+    TSC_OFFSET                      = 0x2010,
     EPT_POINTER                     = 0x201A,
     XSS_EXITING_BITMAP              = 0x202C,
     GUEST_PHYSICAL_ADDRESS          = 0x2400,
@@ -174,6 +176,8 @@ typedef struct _VCPU_DATA {
     PVOID XssBitmapVa;
     UINT64 XssBitmapPa;
     PVOID HostStackVa;
+    UINT64* PendingRestorePte;
+    UINT64 PendingRestoreVal;
     BOOLEAN Virtualized;
 } VCPU_DATA;
 
@@ -191,6 +195,6 @@ extern "C" {
     UINT32 AsmLoadAccessRights(UINT16 selector);
     BOOLEAN AsmVmxLaunch();
     void AsmVmExitHandler();
-    void AsmVmCall(UINT64 code);
+    void AsmVmCall(UINT64 code, UINT64 magic);
     void AsmInvept(UINT64 type, INVEPT_DESCRIPTOR* descriptor);
 }

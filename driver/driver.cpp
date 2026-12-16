@@ -1,6 +1,7 @@
 #include "hypervisor.h"
 
-#define IOCTL_THINHV_TELEMETRY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_THINHV_TELEMETRY      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_THINHV_SELF_READ_TEST CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define EPT_READ                (1ULL << 0)
 #define EPT_WRITE               (1ULL << 1)
@@ -9,8 +10,45 @@
 #define EPT_LARGE_PAGE          (1ULL << 7)
 #define EPT_MEMTYPE_SHIFT       3
 
-#define EPT_PD_COUNT            512 // 512 * 1 GB = 512 GB initial identity map
-#define EPT_DYN_POOL_PAGES      64  // 64 pre-allocated 4KB pages for >512GB MMIO BARs
+#define EPT_PD_COUNT            512
+#define EPT_DYN_POOL_PAGES      128
+#define MAX_CLOAKED_PAGES       64
+
+#pragma pack(push, 1)
+typedef struct _THV_DOS_HEADER {
+    UINT16 e_magic;
+    UINT8  pad[58];
+    INT32  e_lfanew;
+} THV_DOS_HEADER;
+
+typedef struct _THV_FILE_HEADER {
+    UINT16 Machine;
+    UINT16 NumberOfSections;
+    UINT32 TimeDateStamp;
+    UINT32 PointerToSymbolTable;
+    UINT32 NumberOfSymbols;
+    UINT16 SizeOfOptionalHeader;
+    UINT16 Characteristics;
+} THV_FILE_HEADER;
+
+typedef struct _THV_NT_HEADERS64 {
+    UINT32 Signature;
+    THV_FILE_HEADER FileHeader;
+} THV_NT_HEADERS64;
+
+typedef struct _THV_SECTION_HEADER {
+    UINT8  Name[8];
+    UINT32 VirtualSize;
+    UINT32 VirtualAddress;
+    UINT32 SizeOfRawData;
+    UINT32 PointerToRawData;
+    UINT32 PointerToRelocations;
+    UINT32 PointerToLinenumbers;
+    UINT16 NumberOfRelocations;
+    UINT16 NumberOfLinenumbers;
+    UINT32 Characteristics;
+} THV_SECTION_HEADER;
+#pragma pack(pop)
 
 typedef struct _MTRR_RANGE {
     UINT64 Base;
@@ -18,6 +56,12 @@ typedef struct _MTRR_RANGE {
     UINT8  Type;
     BOOLEAN Valid;
 } MTRR_RANGE;
+
+typedef struct _CLOAKED_PAGE_ENTRY {
+    UINT64  PagePa;
+    UINT64* PtePtr;
+    UINT64  ExecOnlyPteVal;
+} CLOAKED_PAGE_ENTRY;
 
 typedef struct _EPT_STATE {
     UINT64* Pml4Va;
@@ -30,11 +74,16 @@ typedef struct _EPT_STATE {
     UINT64  PtLow2MbPa;
     UINT64* DynPoolVa;
     UINT64  DynPoolPa;
+    PVOID   ZeroPageVa;
+    UINT64  ZeroPagePa;
     volatile LONG DynPoolNext;
     KSPIN_LOCK DynLock;
     UINT64  MaxPhysMask;
     UINT64  Eptp;
     BOOLEAN Active;
+    BOOLEAN ExecuteOnlySupported;
+    UINT32  CloakedCount;
+    CLOAKED_PAGE_ENTRY CloakedPages[MAX_CLOAKED_PAGES];
 } EPT_STATE;
 
 #pragma pack(push, 1)
@@ -49,6 +98,10 @@ typedef struct _HV_TELEMETRY_DATA {
     UINT32 VirtualizedCpus;
     UINT32 TotalCpus;
     UINT32 VmResumeError;
+    UINT32 CloakedPages;
+    UINT32 CloakReadBlocks;
+    UINT32 TscCompensatedCount;
+    UINT32 StealthFlags;
 } HV_TELEMETRY_DATA;
 #pragma pack(pop)
 
@@ -60,7 +113,9 @@ static EPT_STATE g_Ept = { 0 };
 
 static volatile LONG64 g_ExitCount = 0;
 static volatile LONG64 g_EptViolations = 0;
-static HV_TELEMETRY_DATA g_Telemetry = { 0, 0, -1, 0, 0, 0, 0, 0, 0, 0 };
+static volatile LONG g_CloakReadBlocks = 0;
+static volatile LONG g_TscCompensatedCount = 0;
+static HV_TELEMETRY_DATA g_Telemetry = { 0 };
 
 static UINT64 VmxRead(ULONG field) {
     size_t val = 0;
@@ -115,7 +170,7 @@ static UINT8 SanitizeEptMemType(UINT8 type) {
     if (type == 0 || type == 1 || type == 4 || type == 5 || type == 6) {
         return type;
     }
-    return 0; // Default to Uncacheable (UC) for any unknown type
+    return 0;
 }
 
 static UINT8 GetFixedMtrrTypeForLow1Mb(UINT64 phys_addr) {
@@ -167,6 +222,10 @@ static UINT8 ResolveMtrrTypeForPage(UINT64 phys_addr, const MTRR_RANGE* ranges, 
 }
 
 static void FreeEpt() {
+    if (g_Ept.ZeroPageVa) {
+        MmFreeContiguousMemory(g_Ept.ZeroPageVa);
+        g_Ept.ZeroPageVa = nullptr;
+    }
     if (g_Ept.DynPoolVa) {
         MmFreeContiguousMemory(g_Ept.DynPoolVa);
         g_Ept.DynPoolVa = nullptr;
@@ -196,6 +255,7 @@ static BOOLEAN InitializeIdentityEpt() {
     if ((ept_cap & (1ULL << 6)) == 0 || (ept_cap & (1ULL << 16)) == 0) {
         return FALSE;
     }
+    g_Ept.ExecuteOnlySupported = (ept_cap & 1ULL) != 0;
 
     int ext_info[4] = { 0 };
     __cpuid(ext_info, 0x80000008);
@@ -211,8 +271,9 @@ static BOOLEAN InitializeIdentityEpt() {
     g_Ept.PdPoolVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE * EPT_PD_COUNT, low, high, boundary, MmCached);
     g_Ept.PtLow2MbVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
     g_Ept.DynPoolVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE * EPT_DYN_POOL_PAGES, low, high, boundary, MmCached);
+    g_Ept.ZeroPageVa = MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
 
-    if (!g_Ept.Pml4Va || !g_Ept.PdptVa || !g_Ept.PdPoolVa || !g_Ept.PtLow2MbVa || !g_Ept.DynPoolVa) {
+    if (!g_Ept.Pml4Va || !g_Ept.PdptVa || !g_Ept.PdPoolVa || !g_Ept.PtLow2MbVa || !g_Ept.DynPoolVa || !g_Ept.ZeroPageVa) {
         FreeEpt();
         return FALSE;
     }
@@ -222,15 +283,18 @@ static BOOLEAN InitializeIdentityEpt() {
     RtlZeroMemory(g_Ept.PdPoolVa, PAGE_SIZE * EPT_PD_COUNT);
     RtlZeroMemory(g_Ept.PtLow2MbVa, PAGE_SIZE);
     RtlZeroMemory(g_Ept.DynPoolVa, PAGE_SIZE * EPT_DYN_POOL_PAGES);
+    RtlZeroMemory(g_Ept.ZeroPageVa, PAGE_SIZE);
 
     KeInitializeSpinLock(&g_Ept.DynLock);
     g_Ept.DynPoolNext = 0;
+    g_Ept.CloakedCount = 0;
 
     g_Ept.Pml4Pa = MmGetPhysicalAddress(g_Ept.Pml4Va).QuadPart;
     g_Ept.PdptPa = MmGetPhysicalAddress(g_Ept.PdptVa).QuadPart;
     g_Ept.PdPoolPa = MmGetPhysicalAddress(g_Ept.PdPoolVa).QuadPart;
     g_Ept.PtLow2MbPa = MmGetPhysicalAddress(g_Ept.PtLow2MbVa).QuadPart;
     g_Ept.DynPoolPa = MmGetPhysicalAddress(g_Ept.DynPoolVa).QuadPart;
+    g_Ept.ZeroPagePa = MmGetPhysicalAddress(g_Ept.ZeroPageVa).QuadPart;
 
     UINT64 mtrr_cap = __readmsr(MSR_IA32_MTRRCAP);
     UINT32 var_count = (UINT32)(mtrr_cap & 0xFF);
@@ -281,6 +345,102 @@ static BOOLEAN InitializeIdentityEpt() {
     return TRUE;
 }
 
+static UINT64* GetOrSplit4KbPte(UINT64 gpa) {
+    UINT64 aligned_4kb = gpa & ~0xFFFULL;
+    UINT32 pml4_idx = (UINT32)((aligned_4kb >> 39) & 0x1FF);
+    UINT32 pdpt_idx = (UINT32)((aligned_4kb >> 30) & 0x1FF);
+    UINT32 pd_idx   = (UINT32)((aligned_4kb >> 21) & 0x1FF);
+    UINT32 pt_idx   = (UINT32)((aligned_4kb >> 12) & 0x1FF);
+
+    if (pml4_idx != 0) return nullptr;
+    UINT64* pd_va = (UINT64*)((UINT8*)g_Ept.PdPoolVa + ((UINT64)pdpt_idx * PAGE_SIZE));
+    UINT64 pde = pd_va[pd_idx];
+
+    if ((pde & EPT_LARGE_PAGE) == 0) {
+        UINT64 pt_pa = pde & g_Ept.MaxPhysMask;
+        if (pt_pa == g_Ept.PtLow2MbPa) return &g_Ept.PtLow2MbVa[pt_idx];
+        if (pt_pa >= g_Ept.DynPoolPa && pt_pa < g_Ept.DynPoolPa + PAGE_SIZE * EPT_DYN_POOL_PAGES) {
+            UINT64* pt_va = (UINT64*)((UINT8*)g_Ept.DynPoolVa + (pt_pa - g_Ept.DynPoolPa));
+            return &pt_va[pt_idx];
+        }
+        return nullptr;
+    }
+
+    LONG slot = g_Ept.DynPoolNext;
+    if (slot >= EPT_DYN_POOL_PAGES) return nullptr;
+    g_Ept.DynPoolNext = slot + 1;
+
+    UINT64 pt_pa = g_Ept.DynPoolPa + ((UINT64)slot * PAGE_SIZE);
+    UINT64* pt_va = (UINT64*)((UINT8*)g_Ept.DynPoolVa + ((UINT64)slot * PAGE_SIZE));
+    UINT64 base_2mb = aligned_4kb & ~0x1FFFFFULL;
+    UINT64 mem_type_bits = pde & (0x7ULL << EPT_MEMTYPE_SHIFT);
+
+    for (UINT32 i = 0; i < 512; i++) {
+        UINT64 page_pa = base_2mb + ((UINT64)i * PAGE_SIZE);
+        pt_va[i] = (page_pa & g_Ept.MaxPhysMask) | mem_type_bits | EPT_RWX;
+    }
+
+    pd_va[pd_idx] = (pt_pa & g_Ept.MaxPhysMask) | EPT_RWX;
+    return &pt_va[pt_idx];
+}
+
+static void CloakControlPageAsZero(UINT64 phys_addr) {
+    if (!g_Ept.Active || !phys_addr) return;
+    UINT64* pte = GetOrSplit4KbPte(phys_addr);
+    if (pte) {
+        *pte = (g_Ept.ZeroPagePa & g_Ept.MaxPhysMask) | (6ULL << EPT_MEMTYPE_SHIFT) | EPT_READ;
+    }
+}
+
+static void CloakDriverCodeSections(PVOID driver_base) {
+    if (!g_Ept.Active || !g_Ept.ExecuteOnlySupported || !driver_base) return;
+
+    THV_DOS_HEADER* dos = (THV_DOS_HEADER*)driver_base;
+    if (dos->e_magic != 0x5A4D) return;
+
+    THV_NT_HEADERS64* nt = (THV_NT_HEADERS64*)((UINT8*)driver_base + dos->e_lfanew);
+    if (nt->Signature != 0x00004550) return;
+
+    THV_SECTION_HEADER* sec = (THV_SECTION_HEADER*)((UINT8*)&nt->FileHeader + sizeof(THV_FILE_HEADER) + nt->FileHeader.SizeOfOptionalHeader);
+    for (UINT16 s = 0; s < nt->FileHeader.NumberOfSections; s++) {
+        UINT32 ch = sec[s].Characteristics;
+        BOOLEAN is_exec = (ch & 0x20000000U) != 0; // IMAGE_SCN_MEM_EXECUTE
+        BOOLEAN is_write = (ch & 0x80000000U) != 0; // IMAGE_SCN_MEM_WRITE
+        BOOLEAN is_disc = (ch & 0x02000000U) != 0; // IMAGE_SCN_MEM_DISCARDABLE
+        if (!is_exec || is_write || is_disc) continue;
+
+        UINT8* sec_start = (UINT8*)driver_base + sec[s].VirtualAddress;
+        UINT32 sec_size = sec[s].VirtualSize;
+        for (UINT32 off = 0; off < sec_size; off += PAGE_SIZE) {
+            if (g_Ept.CloakedCount >= MAX_CLOAKED_PAGES) break;
+            UINT64 pa = MmGetPhysicalAddress(sec_start + off).QuadPart & ~0xFFFULL;
+            if (!pa) continue;
+
+            UINT64* pte = GetOrSplit4KbPte(pa);
+            if (!pte) continue;
+
+            UINT64 mem_type_bits = *pte & (0x7ULL << EPT_MEMTYPE_SHIFT);
+            UINT64 exec_only_val = (pa & g_Ept.MaxPhysMask) | mem_type_bits | EPT_EXECUTE;
+            *pte = exec_only_val;
+
+            CLOAKED_PAGE_ENTRY* entry = &g_Ept.CloakedPages[g_Ept.CloakedCount++];
+            entry->PagePa = pa;
+            entry->PtePtr = pte;
+            entry->ExecOnlyPteVal = exec_only_val;
+        }
+    }
+}
+
+static CLOAKED_PAGE_ENTRY* FindCloakedCodePage(UINT64 gpa) {
+    UINT64 page_pa = gpa & ~0xFFFULL;
+    for (UINT32 i = 0; i < g_Ept.CloakedCount; i++) {
+        if (g_Ept.CloakedPages[i].PagePa == page_pa) {
+            return &g_Ept.CloakedPages[i];
+        }
+    }
+    return nullptr;
+}
+
 static BOOLEAN MapHighMmio2MbPage(UINT64 gpa) {
     if (!g_Ept.Active || !g_Ept.DynPoolVa) return FALSE;
     if ((gpa & ~g_Ept.MaxPhysMask) != 0) return FALSE;
@@ -329,15 +489,9 @@ static BOOLEAN MapHighMmio2MbPage(UINT64 gpa) {
         pd_va = (UINT64*)((UINT8*)g_Ept.DynPoolVa + (pd_pa - g_Ept.DynPoolPa));
     }
 
-    if ((pd_va[pd_idx] & EPT_RWX) != 0) {
-        KeReleaseSpinLock(&g_Ept.DynLock, old_irql);
-        INVEPT_DESCRIPTOR desc = { g_Ept.Eptp, 0 };
-        AsmInvept(1, &desc);
-        return TRUE;
+    if ((pd_va[pd_idx] & EPT_RWX) == 0) {
+        pd_va[pd_idx] = (aligned_2mb & g_Ept.MaxPhysMask) | EPT_LARGE_PAGE | EPT_RWX;
     }
-
-    // High >512GB addresses are PCIe 64-bit MMIO BARs -> Uncacheable (UC = 0)
-    pd_va[pd_idx] = (aligned_2mb & g_Ept.MaxPhysMask) | EPT_LARGE_PAGE | EPT_RWX;
 
     KeReleaseSpinLock(&g_Ept.DynLock, old_irql);
 
@@ -391,7 +545,8 @@ static void SetupVmcs(VCPU_DATA* vcpu, ULONG cpu_index) {
     BOOLEAN use_true = ((basic >> 55) & 1) != 0;
 
     UINT32 pin_ctl = AdjustControls(0, use_true ? MSR_IA32_VMX_TRUE_PINBASED : MSR_IA32_VMX_PINBASED_CTLS);
-    UINT32 proc_ctl = AdjustControls((1U << 28) | (1U << 31), use_true ? MSR_IA32_VMX_TRUE_PROCBASED : MSR_IA32_VMX_PROCBASED_CTLS);
+    // Bit 3 = Use TSC offsetting, Bit 28 = Use MSR bitmaps, Bit 31 = Activate secondary controls
+    UINT32 proc_ctl = AdjustControls((1U << 3) | (1U << 28) | (1U << 31), use_true ? MSR_IA32_VMX_TRUE_PROCBASED : MSR_IA32_VMX_PROCBASED_CTLS);
     UINT32 desired_proc2 = (1U << 1) | (1U << 3) | (1U << 12) | (1U << 20);
     UINT32 proc_ctl2 = AdjustControls(desired_proc2, MSR_IA32_VMX_PROCBASED_CTLS2);
     UINT32 exit_ctl = AdjustControls((1U << 9) | (1U << 15), use_true ? MSR_IA32_VMX_TRUE_EXIT : MSR_IA32_VMX_EXIT_CTLS);
@@ -404,6 +559,7 @@ static void SetupVmcs(VCPU_DATA* vcpu, ULONG cpu_index) {
     VmxWrite(VM_ENTRY_CONTROLS, entry_ctl);
     VmxWrite(MSR_BITMAP, vcpu->MsrBitmapPa);
     VmxWrite(XSS_EXITING_BITMAP, vcpu->XssBitmapPa);
+    VmxWrite(TSC_OFFSET, 0);
     VmxWrite(EPT_POINTER, g_Ept.Eptp);
     VmxWrite(VMCS_LINK_POINTER, ~0ULL);
 
@@ -524,6 +680,11 @@ static BOOLEAN VirtualizeCurrentCpu(VCPU_DATA* vcpu, ULONG cpu_index) {
     vcpu->VmcsPa = MmGetPhysicalAddress(vcpu->VmcsVa).QuadPart;
     vcpu->MsrBitmapPa = MmGetPhysicalAddress(vcpu->MsrBitmapVa).QuadPart;
     vcpu->XssBitmapPa = MmGetPhysicalAddress(vcpu->XssBitmapVa).QuadPart;
+
+    CloakControlPageAsZero(vcpu->VmxonPa);
+    CloakControlPageAsZero(vcpu->VmcsPa);
+    CloakControlPageAsZero(vcpu->MsrBitmapPa);
+    CloakControlPageAsZero(vcpu->XssBitmapPa);
 
     KIRQL old_irql;
     KeRaiseIrql(DISPATCH_LEVEL, &old_irql);
@@ -692,6 +853,7 @@ static BOOLEAN HandleXsetbv(GUEST_REGS* regs) {
 }
 
 extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
+    UINT64 tsc_start = __rdtsc();
     UINT32 reason = (UINT32)(VmxRead(VM_EXIT_REASON) & 0xFFFF);
     UINT64 rip = VmxRead(GUEST_RIP);
     UINT64 len = VmxRead(VM_EXIT_INSTRUCTION_LEN);
@@ -716,27 +878,48 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 10) { // CPUID
+    if (reason == 10) { // CPUID (Stealth + Authenticated Telemetry)
         UINT32 leaf = (UINT32)regs->rax;
-        if (leaf == HV_CPUID_SIGNATURE_LEAF) {
+        UINT32 subleaf = (UINT32)regs->rcx;
+
+        if (leaf == HV_CPUID_SIGNATURE_LEAF && subleaf == HV_AUTH_MAGIC) {
             regs->rax = (UINT32)g_ExitCount;
             regs->rbx = 0x6E696854; // "Thin"
             regs->rcx = 0x522D5648; // "HV-R"
             regs->rdx = 0x31676E69; // "ing1"
-        } else if (leaf == HV_CPUID_TELEMETRY_LEAF) {
+        } else if (leaf == HV_CPUID_TELEMETRY_LEAF && subleaf == HV_AUTH_MAGIC) {
             regs->rax = (UINT32)g_EptViolations;
             regs->rbx = (UINT32)(g_Ept.Eptp & 0xFFFFFFFFULL);
             regs->rcx = (UINT32)(g_Ept.Eptp >> 32);
             regs->rdx = g_Ept.Active ? 0x45505434 : 0; // "EPT4"
         } else {
             int cpu_info[4] = { 0 };
-            __cpuidex(cpu_info, (int)regs->rax, (int)regs->rcx);
+            __cpuidex(cpu_info, (int)leaf, (int)subleaf);
+            if (leaf == 1) {
+                cpu_info[2] &= ~(1 << 31); // Clear Hypervisor Present bit (ECX[31] = 0)
+            }
             regs->rax = (UINT32)cpu_info[0];
             regs->rbx = (UINT32)cpu_info[1];
             regs->rcx = (UINT32)cpu_info[2];
             regs->rdx = (UINT32)cpu_info[3];
         }
+
         AdvanceGuestRip(rip, len);
+
+        // Compensate VM-Exit overhead in TSC_OFFSET for CPUID timing stealth
+        UINT64 proc_ctl = VmxRead(CPU_BASED_VM_EXEC_CTRL);
+        if (proc_ctl & (1ULL << 3)) {
+            UINT64 tsc_end = __rdtsc();
+            if (tsc_end > tsc_start) {
+                UINT64 delta = tsc_end - tsc_start;
+                if (delta > 2500) delta = 2500;
+                if (delta > 90) {
+                    UINT64 cur_off = VmxRead(TSC_OFFSET);
+                    VmxWrite(TSC_OFFSET, cur_off - (delta - 90));
+                    InterlockedIncrement(&g_TscCompensatedCount);
+                }
+            }
+        }
         return TRUE;
     }
 
@@ -774,8 +957,9 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 18) { // VMCALL
-        if (regs->rax == HV_VMCALL_DEVIRTUALIZE) {
+    if (reason == 18) { // Authenticated VMCALL
+        UINT16 cs = (UINT16)VmxRead(GUEST_CS_SELECTOR);
+        if ((cs & 3) == 0 && regs->rax == HV_VMCALL_DEVIRTUALIZE && (UINT32)regs->rcx == HV_AUTH_MAGIC) {
             return DevirtualizeCurrentExit(regs, rip + len);
         }
         InjectUd();
@@ -810,11 +994,54 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 48) { // EPT Violation -> dynamically map >512GB PCIe BAR and retry instruction!
-        InterlockedIncrement64(&g_EptViolations);
+    if (reason == 37) { // Monitor Trap Flag (MTF) restore after cloaked code read
+        ULONG idx = KeGetCurrentProcessorNumberEx(nullptr);
+        if (g_Vcpus && idx < g_CpuCount && g_Vcpus[idx].PendingRestorePte) {
+            *g_Vcpus[idx].PendingRestorePte = g_Vcpus[idx].PendingRestoreVal;
+            g_Vcpus[idx].PendingRestorePte = nullptr;
+            INVEPT_DESCRIPTOR desc = { g_Ept.Eptp, 0 };
+            AsmInvept(1, &desc);
+        }
+        UINT64 proc_ctl = VmxRead(CPU_BASED_VM_EXEC_CTRL);
+        VmxWrite(CPU_BASED_VM_EXEC_CTRL, proc_ctl & ~(1ULL << 27));
+        return TRUE;
+    }
+
+    if (reason == 48) { // EPT Violation
         UINT64 gpa = VmxRead(GUEST_PHYSICAL_ADDRESS);
+        UINT64 qual = VmxRead(EXIT_QUALIFICATION);
+
+        CLOAKED_PAGE_ENTRY* cloaked = FindCloakedCodePage(gpa);
+        if (cloaked) {
+            if (qual & 0x4ULL) {
+                // Concurrent execution fetch while another core briefly swapped PTE -> restore Execute-Only
+                *cloaked->PtePtr = cloaked->ExecOnlyPteVal;
+                INVEPT_DESCRIPTOR desc = { g_Ept.Eptp, 0 };
+                AsmInvept(1, &desc);
+                return TRUE;
+            }
+            if (qual & 0x1ULL) {
+                // Data read attempt on cloaked .text page -> redirect to ZeroPage for 1 instruction via MTF
+                ULONG idx = KeGetCurrentProcessorNumberEx(nullptr);
+                if (g_Vcpus && idx < g_CpuCount) {
+                    *cloaked->PtePtr = (g_Ept.ZeroPagePa & g_Ept.MaxPhysMask) | (6ULL << EPT_MEMTYPE_SHIFT) | EPT_READ;
+                    INVEPT_DESCRIPTOR desc = { g_Ept.Eptp, 0 };
+                    AsmInvept(1, &desc);
+
+                    g_Vcpus[idx].PendingRestorePte = cloaked->PtePtr;
+                    g_Vcpus[idx].PendingRestoreVal = cloaked->ExecOnlyPteVal;
+
+                    UINT64 proc_ctl = VmxRead(CPU_BASED_VM_EXEC_CTRL);
+                    VmxWrite(CPU_BASED_VM_EXEC_CTRL, proc_ctl | (1ULL << 27));
+                    InterlockedIncrement(&g_CloakReadBlocks);
+                    return TRUE;
+                }
+            }
+        }
+
+        InterlockedIncrement64(&g_EptViolations);
         if (MapHighMmio2MbPage(gpa)) {
-            return TRUE; // Retry faulting guest instruction seamlessly
+            return TRUE;
         }
         if (InterlockedCompareExchange64(&g_Telemetry.UnexpectedReason, 48, -1) == -1) {
             g_Telemetry.UnexpectedQual = gpa;
@@ -886,10 +1113,11 @@ static NTSTATUS DispatchCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     UNREFERENCED_PARAMETER(DeviceObject);
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+    ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG info = 0;
 
-    if (stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_THINHV_TELEMETRY) {
+    if (code == IOCTL_THINHV_TELEMETRY) {
         if (stack->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(HV_TELEMETRY_DATA)) {
             g_Telemetry.ExitCount = g_ExitCount;
             g_Telemetry.EptViolations = g_EptViolations;
@@ -903,9 +1131,23 @@ static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             }
             g_Telemetry.VirtualizedCpus = active;
             g_Telemetry.TotalCpus = g_CpuCount;
+            g_Telemetry.CloakedPages = g_Ept.CloakedCount;
+            g_Telemetry.CloakReadBlocks = (UINT32)g_CloakReadBlocks;
+            g_Telemetry.TscCompensatedCount = (UINT32)g_TscCompensatedCount;
+            g_Telemetry.StealthFlags = (g_Ept.ExecuteOnlySupported ? 1U : 0U) | (1U << 1) | (1U << 2);
             RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &g_Telemetry, sizeof(HV_TELEMETRY_DATA));
             status = STATUS_SUCCESS;
             info = sizeof(HV_TELEMETRY_DATA);
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+    } else if (code == IOCTL_THINHV_SELF_READ_TEST) {
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(UINT64)) {
+            UINT64 fn_addr = (UINT64)(ULONG_PTR)&VmExitDispatch;
+            UINT64 read_val = *(volatile UINT64*)fn_addr;
+            *(UINT64*)Irp->AssociatedIrp.SystemBuffer = read_val;
+            status = STATUS_SUCCESS;
+            info = sizeof(UINT64);
         } else {
             status = STATUS_BUFFER_TOO_SMALL;
         }
@@ -928,9 +1170,9 @@ static void FreeAllVcpus() {
             aff.Mask = 1ULL << proc_num.Number;
             KeSetSystemGroupAffinityThread(&aff, &old_aff);
             int cpu_info[4] = { 0 };
-            __cpuid(cpu_info, HV_CPUID_SIGNATURE_LEAF);
+            __cpuidex(cpu_info, HV_CPUID_SIGNATURE_LEAF, HV_AUTH_MAGIC);
             if (cpu_info[1] == 0x6E696854) {
-                AsmVmCall(HV_VMCALL_DEVIRTUALIZE);
+                AsmVmCall(HV_VMCALL_DEVIRTUALIZE, HV_AUTH_MAGIC);
             }
             KeRevertToUserGroupAffinityThread(&old_aff);
             g_Vcpus[i].Virtualized = FALSE;
@@ -978,6 +1220,8 @@ static void DriverUnload(PDRIVER_OBJECT DriverObject) {
 
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     UNREFERENCED_PARAMETER(RegistryPath);
+    g_Telemetry.UnexpectedReason = -1;
+
     DriverObject->DriverUnload = DriverUnload;
     DriverObject->MajorFunction[IRP_MJ_CREATE] = DispatchCreateClose;
     DriverObject->MajorFunction[IRP_MJ_CLOSE] = DispatchCreateClose;
@@ -995,6 +1239,11 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     if (!InitializeIdentityEpt()) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+
+    CloakControlPageAsZero(g_Ept.Pml4Pa);
+    CloakControlPageAsZero(g_Ept.PdptPa);
+    CloakControlPageAsZero(g_Ept.PtLow2MbPa);
+    CloakDriverCodeSections(DriverObject->DriverStart);
 
     UNICODE_STRING dev_name = RTL_CONSTANT_STRING(L"\\Device\\ThinHypervisor");
     UNICODE_STRING sym_name = RTL_CONSTANT_STRING(L"\\DosDevices\\ThinHypervisor");
