@@ -1,7 +1,7 @@
 #include "hypervisor.h"
 
-#define IOCTL_THINHV_TELEMETRY    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_THINHV_STEALTH_TEST CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_THINHV_TELEMETRY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_THINHV_CR4_CHECK CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define EPT_READ                (1ULL << 0)
 #define EPT_WRITE               (1ULL << 1)
@@ -11,7 +11,7 @@
 #define EPT_MEMTYPE_SHIFT       3
 
 #define EPT_PD_COUNT            512
-#define EPT_DYN_POOL_PAGES      128
+#define EPT_DYN_POOL_PAGES      64
 
 typedef struct _MTRR_RANGE {
     UINT64 Base;
@@ -31,13 +31,10 @@ typedef struct _EPT_STATE {
     UINT64  PtLow2MbPa;
     UINT64* DynPoolVa;
     UINT64  DynPoolPa;
-    PVOID   ZeroPageVa;
-    UINT64  ZeroPagePa;
     volatile LONG DynPoolNext;
     KSPIN_LOCK DynLock;
     UINT64  MaxPhysMask;
     UINT64  Eptp;
-    UINT32  CloakedPages;
     BOOLEAN Active;
 } EPT_STATE;
 
@@ -53,14 +50,7 @@ typedef struct _HV_TELEMETRY_DATA {
     UINT32 VirtualizedCpus;
     UINT32 TotalCpus;
     UINT32 VmResumeError;
-    UINT32 CloakedPages;
-    UINT32 Reserved;
 } HV_TELEMETRY_DATA;
-
-typedef struct _HV_STEALTH_PROBE {
-    UINT64 CloakedVmxonRead;
-    UINT64 GuestCr4;
-} HV_STEALTH_PROBE;
 #pragma pack(pop)
 
 static VCPU_DATA* g_Vcpus = nullptr;
@@ -71,7 +61,7 @@ static EPT_STATE g_Ept = { 0 };
 
 static volatile LONG64 g_ExitCount = 0;
 static volatile LONG64 g_EptViolations = 0;
-static HV_TELEMETRY_DATA g_Telemetry = { 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static HV_TELEMETRY_DATA g_Telemetry = { 0, 0, -1, 0, 0, 0, 0, 0, 0, 0 };
 
 static UINT64 VmxRead(ULONG field) {
     size_t val = 0;
@@ -178,10 +168,6 @@ static UINT8 ResolveMtrrTypeForPage(UINT64 phys_addr, const MTRR_RANGE* ranges, 
 }
 
 static void FreeEpt() {
-    if (g_Ept.ZeroPageVa) {
-        MmFreeContiguousMemory(g_Ept.ZeroPageVa);
-        g_Ept.ZeroPageVa = nullptr;
-    }
     if (g_Ept.DynPoolVa) {
         MmFreeContiguousMemory(g_Ept.DynPoolVa);
         g_Ept.DynPoolVa = nullptr;
@@ -226,9 +212,8 @@ static BOOLEAN InitializeIdentityEpt() {
     g_Ept.PdPoolVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE * EPT_PD_COUNT, low, high, boundary, MmCached);
     g_Ept.PtLow2MbVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
     g_Ept.DynPoolVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE * EPT_DYN_POOL_PAGES, low, high, boundary, MmCached);
-    g_Ept.ZeroPageVa = MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
 
-    if (!g_Ept.Pml4Va || !g_Ept.PdptVa || !g_Ept.PdPoolVa || !g_Ept.PtLow2MbVa || !g_Ept.DynPoolVa || !g_Ept.ZeroPageVa) {
+    if (!g_Ept.Pml4Va || !g_Ept.PdptVa || !g_Ept.PdPoolVa || !g_Ept.PtLow2MbVa || !g_Ept.DynPoolVa) {
         FreeEpt();
         return FALSE;
     }
@@ -238,18 +223,15 @@ static BOOLEAN InitializeIdentityEpt() {
     RtlZeroMemory(g_Ept.PdPoolVa, PAGE_SIZE * EPT_PD_COUNT);
     RtlZeroMemory(g_Ept.PtLow2MbVa, PAGE_SIZE);
     RtlZeroMemory(g_Ept.DynPoolVa, PAGE_SIZE * EPT_DYN_POOL_PAGES);
-    RtlZeroMemory(g_Ept.ZeroPageVa, PAGE_SIZE);
 
     KeInitializeSpinLock(&g_Ept.DynLock);
     g_Ept.DynPoolNext = 0;
-    g_Ept.CloakedPages = 0;
 
     g_Ept.Pml4Pa = MmGetPhysicalAddress(g_Ept.Pml4Va).QuadPart;
     g_Ept.PdptPa = MmGetPhysicalAddress(g_Ept.PdptVa).QuadPart;
     g_Ept.PdPoolPa = MmGetPhysicalAddress(g_Ept.PdPoolVa).QuadPart;
     g_Ept.PtLow2MbPa = MmGetPhysicalAddress(g_Ept.PtLow2MbVa).QuadPart;
     g_Ept.DynPoolPa = MmGetPhysicalAddress(g_Ept.DynPoolVa).QuadPart;
-    g_Ept.ZeroPagePa = MmGetPhysicalAddress(g_Ept.ZeroPageVa).QuadPart;
 
     UINT64 mtrr_cap = __readmsr(MSR_IA32_MTRRCAP);
     UINT32 var_count = (UINT32)(mtrr_cap & 0xFF);
@@ -300,49 +282,6 @@ static BOOLEAN InitializeIdentityEpt() {
     return TRUE;
 }
 
-static void CloakControlPageAsZero(UINT64 phys_addr) {
-    if (!g_Ept.Active || !phys_addr) return;
-    UINT64 aligned_4kb = phys_addr & ~0xFFFULL;
-    UINT32 pml4_idx = (UINT32)((aligned_4kb >> 39) & 0x1FF);
-    UINT32 pdpt_idx = (UINT32)((aligned_4kb >> 30) & 0x1FF);
-    UINT32 pd_idx   = (UINT32)((aligned_4kb >> 21) & 0x1FF);
-    UINT32 pt_idx   = (UINT32)((aligned_4kb >> 12) & 0x1FF);
-
-    if (pml4_idx != 0 || pdpt_idx >= EPT_PD_COUNT) return;
-
-    UINT64* pd_va = (UINT64*)((UINT8*)g_Ept.PdPoolVa + ((UINT64)pdpt_idx * PAGE_SIZE));
-    UINT64 pde = pd_va[pd_idx];
-    UINT64* pt_va = nullptr;
-
-    if ((pde & EPT_LARGE_PAGE) == 0) {
-        UINT64 pt_pa = pde & g_Ept.MaxPhysMask;
-        if (pt_pa == g_Ept.PtLow2MbPa) {
-            pt_va = g_Ept.PtLow2MbVa;
-        } else if (pt_pa >= g_Ept.DynPoolPa && pt_pa < g_Ept.DynPoolPa + PAGE_SIZE * EPT_DYN_POOL_PAGES) {
-            pt_va = (UINT64*)((UINT8*)g_Ept.DynPoolVa + (pt_pa - g_Ept.DynPoolPa));
-        }
-    } else {
-        LONG slot = g_Ept.DynPoolNext;
-        if (slot < EPT_DYN_POOL_PAGES) {
-            g_Ept.DynPoolNext = slot + 1;
-            UINT64 pt_pa = g_Ept.DynPoolPa + ((UINT64)slot * PAGE_SIZE);
-            pt_va = (UINT64*)((UINT8*)g_Ept.DynPoolVa + ((UINT64)slot * PAGE_SIZE));
-            UINT64 base_2mb = aligned_4kb & ~0x1FFFFFULL;
-            UINT64 mem_type_bits = pde & (0x7ULL << EPT_MEMTYPE_SHIFT);
-            for (UINT32 i = 0; i < 512; i++) {
-                UINT64 page_pa = base_2mb + ((UINT64)i * PAGE_SIZE);
-                pt_va[i] = (page_pa & g_Ept.MaxPhysMask) | mem_type_bits | EPT_RWX;
-            }
-            pd_va[pd_idx] = (pt_pa & g_Ept.MaxPhysMask) | EPT_RWX;
-        }
-    }
-
-    if (pt_va) {
-        pt_va[pt_idx] = (g_Ept.ZeroPagePa & g_Ept.MaxPhysMask) | (6ULL << EPT_MEMTYPE_SHIFT) | EPT_READ;
-        g_Ept.CloakedPages++;
-    }
-}
-
 static BOOLEAN MapHighMmio2MbPage(UINT64 gpa) {
     if (!g_Ept.Active || !g_Ept.DynPoolVa) return FALSE;
     if ((gpa & ~g_Ept.MaxPhysMask) != 0) return FALSE;
@@ -391,9 +330,14 @@ static BOOLEAN MapHighMmio2MbPage(UINT64 gpa) {
         pd_va = (UINT64*)((UINT8*)g_Ept.DynPoolVa + (pd_pa - g_Ept.DynPoolPa));
     }
 
-    if ((pd_va[pd_idx] & EPT_RWX) == 0) {
-        pd_va[pd_idx] = (aligned_2mb & g_Ept.MaxPhysMask) | EPT_LARGE_PAGE | EPT_RWX;
+    if ((pd_va[pd_idx] & EPT_RWX) != 0) {
+        KeReleaseSpinLock(&g_Ept.DynLock, old_irql);
+        INVEPT_DESCRIPTOR desc = { g_Ept.Eptp, 0 };
+        AsmInvept(1, &desc);
+        return TRUE;
     }
+
+    pd_va[pd_idx] = (aligned_2mb & g_Ept.MaxPhysMask) | EPT_LARGE_PAGE | EPT_RWX;
 
     KeReleaseSpinLock(&g_Ept.DynLock, old_irql);
 
@@ -580,11 +524,6 @@ static BOOLEAN VirtualizeCurrentCpu(VCPU_DATA* vcpu, ULONG cpu_index) {
     vcpu->VmcsPa = MmGetPhysicalAddress(vcpu->VmcsVa).QuadPart;
     vcpu->MsrBitmapPa = MmGetPhysicalAddress(vcpu->MsrBitmapVa).QuadPart;
     vcpu->XssBitmapPa = MmGetPhysicalAddress(vcpu->XssBitmapVa).QuadPart;
-
-    CloakControlPageAsZero(vcpu->VmxonPa);
-    CloakControlPageAsZero(vcpu->VmcsPa);
-    CloakControlPageAsZero(vcpu->MsrBitmapPa);
-    CloakControlPageAsZero(vcpu->XssBitmapPa);
 
     KIRQL old_irql;
     KeRaiseIrql(DISPATCH_LEVEL, &old_irql);
@@ -795,7 +734,7 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
             int cpu_info[4] = { 0 };
             __cpuidex(cpu_info, (int)leaf, (int)subleaf);
             if (leaf == 1) {
-                cpu_info[2] &= ~(1 << 31); // Clear Hypervisor Present bit (ECX[31] = 0)
+                cpu_info[2] &= ~(1 << 31); // Mask Hypervisor Present bit (ECX[31] = 0)
             }
             regs->rax = (UINT32)cpu_info[0];
             regs->rbx = (UINT32)cpu_info[1];
@@ -971,25 +910,17 @@ static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             }
             g_Telemetry.VirtualizedCpus = active;
             g_Telemetry.TotalCpus = g_CpuCount;
-            g_Telemetry.CloakedPages = g_Ept.CloakedPages;
             RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &g_Telemetry, sizeof(HV_TELEMETRY_DATA));
             status = STATUS_SUCCESS;
             info = sizeof(HV_TELEMETRY_DATA);
         } else {
             status = STATUS_BUFFER_TOO_SMALL;
         }
-    } else if (code == IOCTL_THINHV_STEALTH_TEST) {
-        if (stack->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(HV_STEALTH_PROBE)) {
-            HV_STEALTH_PROBE probe = { 0xFFFFFFFFFFFFFFFFULL, __readcr4() };
-            if (g_Vcpus && g_Vcpus[0].VmxonPa) {
-                MM_COPY_ADDRESS src = { 0 };
-                src.PhysicalAddress.QuadPart = g_Vcpus[0].VmxonPa;
-                SIZE_T bytes = 0;
-                MmCopyMemory(&probe.CloakedVmxonRead, src, sizeof(UINT64), MM_COPY_MEMORY_PHYSICAL, &bytes);
-            }
-            RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &probe, sizeof(HV_STEALTH_PROBE));
+    } else if (code == IOCTL_THINHV_CR4_CHECK) {
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(UINT64)) {
+            *(UINT64*)Irp->AssociatedIrp.SystemBuffer = __readcr4();
             status = STATUS_SUCCESS;
-            info = sizeof(HV_STEALTH_PROBE);
+            info = sizeof(UINT64);
         } else {
             status = STATUS_BUFFER_TOO_SMALL;
         }
@@ -1081,10 +1012,6 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     if (!InitializeIdentityEpt()) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-
-    CloakControlPageAsZero(g_Ept.Pml4Pa);
-    CloakControlPageAsZero(g_Ept.PdptPa);
-    CloakControlPageAsZero(g_Ept.PtLow2MbPa);
 
     UNICODE_STRING dev_name = RTL_CONSTANT_STRING(L"\\Device\\ThinHypervisor");
     UNICODE_STRING sym_name = RTL_CONSTANT_STRING(L"\\DosDevices\\ThinHypervisor");
