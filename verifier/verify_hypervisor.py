@@ -5,8 +5,9 @@ import time
 
 GENERIC_READ = 0x80000000
 OPEN_EXISTING = 3
-IOCTL_THINHV_TELEMETRY = (0x22 << 16) | (0 << 14) | (0x800 << 2) | 0
-IOCTL_THINHV_CR4_CHECK = (0x22 << 16) | (0 << 14) | (0x801 << 2) | 0
+IOCTL_THINHV_TELEMETRY   = (0x22 << 16) | (0 << 14) | (0x800 << 2) | 0
+IOCTL_THINHV_CR4_CHECK   = (0x22 << 16) | (0 << 14) | (0x801 << 2) | 0
+IOCTL_THINHV_BRIDGE_TEST = (0x22 << 16) | (0 << 14) | (0x802 << 2) | 0
 HV_AUTH_MAGIC = 0xCAFEBABE
 
 def read_ioctl_telemetry(k32):
@@ -44,6 +45,25 @@ def read_guest_cr4(k32):
     if not ok or returned.value < 8:
         return None
     return struct.unpack("<Q", buf.raw[:8])[0]
+
+def run_bridge_test(k32):
+    h = k32.CreateFileW("\\\\.\\ThinHypervisor", GENERIC_READ, 3, None, OPEN_EXISTING, 0, None)
+    if h in (-1, 0, 0xFFFFFFFFFFFFFFFF):
+        return None
+    buf = ctypes.create_string_buffer(32)
+    returned = ctypes.c_uint32(0)
+    ok = k32.DeviceIoControl(h, IOCTL_THINHV_BRIDGE_TEST, None, 0, buf, 32, ctypes.byref(returned), None)
+    k32.CloseHandle(h)
+    if not ok or returned.value < 32:
+        return None
+    vals = struct.unpack("<QQQII", buf.raw[:32])
+    return {
+        "expected": vals[0],
+        "ring1_read": vals[1],
+        "guest_cr3": vals[2],
+        "calls": vals[3],
+        "verified": vals[4],
+    }
 
 def query_hv(seconds=10):
     k32 = ctypes.windll.kernel32
@@ -91,6 +111,15 @@ def query_hv(seconds=10):
             f"YetkisizCPUID={'Gizli' if unauth_sig != b'ThinHV-Ring1' else 'ACIK'} | AuthKey=0x{HV_AUTH_MAGIC:X}",
             flush=True
         )
+
+        bridge = run_bridge_test(k32)
+        if bridge:
+            durum = "DOGRULANDI" if bridge["verified"] == 1 else "HATALI"
+            print(
+                f"[Bridge]  Ring1_MemRead={durum} (0x{bridge['ring1_read']:016X} == 0x{bridge['expected']:016X}) | "
+                f"GuestCR3=0x{bridge['guest_cr3']:X} | BridgeCalls={bridge['calls']}",
+                flush=True
+            )
 
     for sec in range(seconds):
         active_cores = 0

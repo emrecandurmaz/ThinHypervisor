@@ -68,6 +68,14 @@ AsmVmCall PROC
     ret
 AsmVmCall ENDP
 
+AsmVmCallRead PROC
+    mov rax, rcx
+    mov rcx, rdx
+    mov rdx, r8
+    vmcall
+    ret
+AsmVmCallRead ENDP
+
 AsmInvept PROC
     db 66h, 0Fh, 38h, 80h, 0Ah  ; invept rcx, oword ptr [rdx]
     ret

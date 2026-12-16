@@ -1,7 +1,8 @@
 #include "hypervisor.h"
 
-#define IOCTL_THINHV_TELEMETRY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_THINHV_CR4_CHECK CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_THINHV_TELEMETRY   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_THINHV_CR4_CHECK   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_THINHV_BRIDGE_TEST CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define EPT_READ                (1ULL << 0)
 #define EPT_WRITE               (1ULL << 1)
@@ -51,6 +52,14 @@ typedef struct _HV_TELEMETRY_DATA {
     UINT32 TotalCpus;
     UINT32 VmResumeError;
 } HV_TELEMETRY_DATA;
+
+typedef struct _HV_BRIDGE_RESULT {
+    UINT64 ExpectedValue;
+    UINT64 Ring1ReadValue;
+    UINT64 GuestCr3;
+    UINT32 BridgeCalls;
+    UINT32 Verified;
+} HV_BRIDGE_RESULT;
 #pragma pack(pop)
 
 static VCPU_DATA* g_Vcpus = nullptr;
@@ -61,6 +70,7 @@ static EPT_STATE g_Ept = { 0 };
 
 static volatile LONG64 g_ExitCount = 0;
 static volatile LONG64 g_EptViolations = 0;
+static volatile LONG g_BridgeCalls = 0;
 static HV_TELEMETRY_DATA g_Telemetry = { 0, 0, -1, 0, 0, 0, 0, 0, 0, 0 };
 
 static UINT64 VmxRead(ULONG field) {
@@ -779,10 +789,25 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 18) { // Authenticated VMCALL
+    if (reason == 18) { // Authenticated Ring -1 VMCALL Bridge
         UINT16 cs = (UINT16)VmxRead(GUEST_CS_SELECTOR);
-        if ((cs & 3) == 0 && regs->rax == HV_VMCALL_DEVIRTUALIZE && (UINT32)regs->rcx == HV_AUTH_MAGIC) {
-            return DevirtualizeCurrentExit(regs, rip + len);
+        if ((cs & 3) == 0 && (UINT32)regs->rcx == HV_AUTH_MAGIC) {
+            if (regs->rax == HV_VMCALL_DEVIRTUALIZE) {
+                return DevirtualizeCurrentExit(regs, rip + len);
+            }
+            if (regs->rax == HV_VMCALL_READ_QWORD) {
+                UINT64 target_va = regs->rdx;
+                regs->rax = (target_va >= 0xFFFF800000000000ULL) ? *(volatile UINT64*)target_va : 0;
+                InterlockedIncrement(&g_BridgeCalls);
+                AdvanceGuestRip(rip, len);
+                return TRUE;
+            }
+            if (regs->rax == HV_VMCALL_GET_GUEST_CR3) {
+                regs->rax = VmxRead(GUEST_CR3);
+                InterlockedIncrement(&g_BridgeCalls);
+                AdvanceGuestRip(rip, len);
+                return TRUE;
+            }
         }
         InjectUd();
         return TRUE;
@@ -921,6 +946,38 @@ static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             *(UINT64*)Irp->AssociatedIrp.SystemBuffer = __readcr4();
             status = STATUS_SUCCESS;
             info = sizeof(UINT64);
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+    } else if (code == IOCTL_THINHV_BRIDGE_TEST) {
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(HV_BRIDGE_RESULT)) {
+            UINT64* test_buf = (UINT64*)ExAllocatePool2(POOL_FLAG_NON_PAGED, 64, 'vHyT');
+            if (test_buf) {
+                UINT64 expected = 0x5448494E48563031ULL ^ __rdtsc();
+                test_buf[0] = expected;
+
+                UINT64 ring1_val = 0;
+                UINT64 guest_cr3 = 0;
+                if (MmIsAddressValid(test_buf)) {
+                    ring1_val = AsmVmCallRead(HV_VMCALL_READ_QWORD, HV_AUTH_MAGIC, (UINT64)test_buf);
+                    guest_cr3 = AsmVmCallRead(HV_VMCALL_GET_GUEST_CR3, HV_AUTH_MAGIC, 0);
+                }
+
+                ExFreePoolWithTag(test_buf, 'vHyT');
+
+                HV_BRIDGE_RESULT res = { 0 };
+                res.ExpectedValue = expected;
+                res.Ring1ReadValue = ring1_val;
+                res.GuestCr3 = guest_cr3;
+                res.BridgeCalls = (UINT32)g_BridgeCalls;
+                res.Verified = (ring1_val == expected && guest_cr3 != 0) ? 1U : 0U;
+
+                RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &res, sizeof(HV_BRIDGE_RESULT));
+                status = STATUS_SUCCESS;
+                info = sizeof(HV_BRIDGE_RESULT);
+            } else {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+            }
         } else {
             status = STATUS_BUFFER_TOO_SMALL;
         }

@@ -5,6 +5,8 @@
 #define HV_CPUID_SIGNATURE_LEAF         0x13371337
 #define HV_CPUID_TELEMETRY_LEAF         0x13371338
 #define HV_VMCALL_DEVIRTUALIZE          0x13371338
+#define HV_VMCALL_READ_QWORD            0x1337133A
+#define HV_VMCALL_GET_GUEST_CR3         0x1337133B
 #define HV_AUTH_MAGIC                   0xCAFEBABE
 #define HOST_STACK_SIZE                 0x6000
 
@@ -193,5 +195,6 @@ extern "C" {
     BOOLEAN AsmVmxLaunch();
     void AsmVmExitHandler();
     void AsmVmCall(UINT64 code, UINT64 magic);
+    UINT64 AsmVmCallRead(UINT64 code, UINT64 magic, UINT64 arg);
     void AsmInvept(UINT64 type, INVEPT_DESCRIPTOR* descriptor);
 }
