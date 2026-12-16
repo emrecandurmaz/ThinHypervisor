@@ -80,7 +80,11 @@ def query_hv(seconds=10):
             v_cpus = tel["virt_cpus"] if tel else active_cores
             ept_viol = tel["ept_violations"] if tel else 0
             unexp = tel["unexp_reason"] if tel else -1
-            status = "Temiz" if (unexp == -1 and v_cpus == cpu_count) else f"Unexp={unexp}"
+            if unexp == -1 and v_cpus == cpu_count:
+                status = "Temiz"
+            else:
+                qual = tel["unexp_qual"] if tel else 0
+                status = f"Unexp={unexp} (Qual=0x{qual:X})"
             print(
                 f"[{sec}s] Cekirdekler={v_cpus}/{cpu_count} | {ept_tag} (EPTP=0x{eptp_val:016X}) | "
                 f"TotalExits={total_exits} | EptViol={ept_viol} | Status={status}",

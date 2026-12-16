@@ -8,10 +8,9 @@
 #define EPT_RWX                 (EPT_READ | EPT_WRITE | EPT_EXECUTE)
 #define EPT_LARGE_PAGE          (1ULL << 7)
 #define EPT_MEMTYPE_SHIFT       3
-#define EPT_PHYS_MASK           0x000FFFFFFFFFF000ULL
 
-#define EPT_PDPT_COUNT          1
-#define EPT_PD_COUNT            512 // 512 * 1 GB = 512 GB identity-mapped
+#define EPT_PD_COUNT            512 // 512 * 1 GB = 512 GB initial identity map
+#define EPT_DYN_POOL_PAGES      64  // 64 pre-allocated 4KB pages for >512GB MMIO BARs
 
 typedef struct _MTRR_RANGE {
     UINT64 Base;
@@ -25,10 +24,15 @@ typedef struct _EPT_STATE {
     UINT64  Pml4Pa;
     UINT64* PdptVa;
     UINT64  PdptPa;
-    UINT64* PdPoolVa; // 512 contiguous 4 KB pages
+    UINT64* PdPoolVa;
     UINT64  PdPoolPa;
-    UINT64* PtLow2MbVa; // 4 KB table for first 2 MB (Fixed MTRR accuracy)
+    UINT64* PtLow2MbVa;
     UINT64  PtLow2MbPa;
+    UINT64* DynPoolVa;
+    UINT64  DynPoolPa;
+    volatile LONG DynPoolNext;
+    KSPIN_LOCK DynLock;
+    UINT64  MaxPhysMask;
     UINT64  Eptp;
     BOOLEAN Active;
 } EPT_STATE;
@@ -107,6 +111,13 @@ extern "C" void OnVmResumeFailed(GUEST_REGS* regs) {
     regs->rflags = VmxRead(GUEST_RFLAGS);
 }
 
+static UINT8 SanitizeEptMemType(UINT8 type) {
+    if (type == 0 || type == 1 || type == 4 || type == 5 || type == 6) {
+        return type;
+    }
+    return 0; // Default to Uncacheable (UC) for any unknown type
+}
+
 static UINT8 GetFixedMtrrTypeForLow1Mb(UINT64 phys_addr) {
     UINT32 msr_id = 0;
     UINT64 offset = 0;
@@ -133,11 +144,11 @@ static UINT8 GetFixedMtrrTypeForLow1Mb(UINT64 phys_addr) {
 
     UINT64 msr_val = __readmsr(msr_id);
     UINT32 byte_idx = (UINT32)(offset / step);
-    return (UINT8)((msr_val >> (byte_idx * 8)) & 0xFF);
+    return SanitizeEptMemType((UINT8)((msr_val >> (byte_idx * 8)) & 0xFF));
 }
 
 static UINT8 ResolveMtrrTypeForPage(UINT64 phys_addr, const MTRR_RANGE* ranges, UINT32 range_count, UINT8 default_type, BOOLEAN mtrr_enabled, BOOLEAN fixed_enabled) {
-    if (!mtrr_enabled) return 0; // UC
+    if (!mtrr_enabled) return 0;
     if (phys_addr < 0x100000ULL && fixed_enabled) {
         return GetFixedMtrrTypeForLow1Mb(phys_addr);
     }
@@ -146,16 +157,20 @@ static UINT8 ResolveMtrrTypeForPage(UINT64 phys_addr, const MTRR_RANGE* ranges, 
     for (UINT32 i = 0; i < range_count; i++) {
         if (!ranges[i].Valid) continue;
         if ((phys_addr & ranges[i].Mask) == (ranges[i].Base & ranges[i].Mask)) {
-            if (ranges[i].Type == 0) return 0; // UC overrides all
+            if (ranges[i].Type == 0) return 0;
             if (resolved == 0xFF || ranges[i].Type == 4) {
                 resolved = ranges[i].Type;
             }
         }
     }
-    return (resolved != 0xFF) ? resolved : default_type;
+    return SanitizeEptMemType((resolved != 0xFF) ? resolved : default_type);
 }
 
 static void FreeEpt() {
+    if (g_Ept.DynPoolVa) {
+        MmFreeContiguousMemory(g_Ept.DynPoolVa);
+        g_Ept.DynPoolVa = nullptr;
+    }
     if (g_Ept.PtLow2MbVa) {
         MmFreeContiguousMemory(g_Ept.PtLow2MbVa);
         g_Ept.PtLow2MbVa = nullptr;
@@ -179,8 +194,14 @@ static void FreeEpt() {
 static BOOLEAN InitializeIdentityEpt() {
     UINT64 ept_cap = __readmsr(MSR_IA32_VMX_EPT_VPID_CAP);
     if ((ept_cap & (1ULL << 6)) == 0 || (ept_cap & (1ULL << 16)) == 0) {
-        return FALSE; // Requires 4-level page-walk and 2MB EPT pages
+        return FALSE;
     }
+
+    int ext_info[4] = { 0 };
+    __cpuid(ext_info, 0x80000008);
+    UINT32 max_phys_bits = (UINT32)(ext_info[0] & 0xFF);
+    if (max_phys_bits < 36 || max_phys_bits > 52) max_phys_bits = 39;
+    g_Ept.MaxPhysMask = ((1ULL << max_phys_bits) - 1ULL) & ~0xFFFULL;
 
     PHYSICAL_ADDRESS low = { 0 }, high = { 0 }, boundary = { 0 };
     high.QuadPart = -1;
@@ -189,8 +210,9 @@ static BOOLEAN InitializeIdentityEpt() {
     g_Ept.PdptVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
     g_Ept.PdPoolVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE * EPT_PD_COUNT, low, high, boundary, MmCached);
     g_Ept.PtLow2MbVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmCached);
+    g_Ept.DynPoolVa = (UINT64*)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE * EPT_DYN_POOL_PAGES, low, high, boundary, MmCached);
 
-    if (!g_Ept.Pml4Va || !g_Ept.PdptVa || !g_Ept.PdPoolVa || !g_Ept.PtLow2MbVa) {
+    if (!g_Ept.Pml4Va || !g_Ept.PdptVa || !g_Ept.PdPoolVa || !g_Ept.PtLow2MbVa || !g_Ept.DynPoolVa) {
         FreeEpt();
         return FALSE;
     }
@@ -199,13 +221,17 @@ static BOOLEAN InitializeIdentityEpt() {
     RtlZeroMemory(g_Ept.PdptVa, PAGE_SIZE);
     RtlZeroMemory(g_Ept.PdPoolVa, PAGE_SIZE * EPT_PD_COUNT);
     RtlZeroMemory(g_Ept.PtLow2MbVa, PAGE_SIZE);
+    RtlZeroMemory(g_Ept.DynPoolVa, PAGE_SIZE * EPT_DYN_POOL_PAGES);
+
+    KeInitializeSpinLock(&g_Ept.DynLock);
+    g_Ept.DynPoolNext = 0;
 
     g_Ept.Pml4Pa = MmGetPhysicalAddress(g_Ept.Pml4Va).QuadPart;
     g_Ept.PdptPa = MmGetPhysicalAddress(g_Ept.PdptVa).QuadPart;
     g_Ept.PdPoolPa = MmGetPhysicalAddress(g_Ept.PdPoolVa).QuadPart;
     g_Ept.PtLow2MbPa = MmGetPhysicalAddress(g_Ept.PtLow2MbVa).QuadPart;
+    g_Ept.DynPoolPa = MmGetPhysicalAddress(g_Ept.DynPoolVa).QuadPart;
 
-    // Parse system MTRRs
     UINT64 mtrr_cap = __readmsr(MSR_IA32_MTRRCAP);
     UINT32 var_count = (UINT32)(mtrr_cap & 0xFF);
     if (var_count > 32) var_count = 32;
@@ -219,42 +245,104 @@ static BOOLEAN InitializeIdentityEpt() {
     for (UINT32 i = 0; i < var_count; i++) {
         UINT64 phys_base = __readmsr(MSR_IA32_MTRR_PHYSBASE0 + i * 2);
         UINT64 phys_mask = __readmsr(MSR_IA32_MTRR_PHYSMASK0 + i * 2);
-        ranges[i].Base = phys_base & EPT_PHYS_MASK;
-        ranges[i].Mask = phys_mask & EPT_PHYS_MASK;
+        ranges[i].Base = phys_base & g_Ept.MaxPhysMask;
+        ranges[i].Mask = phys_mask & g_Ept.MaxPhysMask;
         ranges[i].Type = (UINT8)(phys_base & 0xFF);
         ranges[i].Valid = (phys_mask & (1ULL << 11)) != 0;
     }
 
-    // PML4[0] -> PDPT (covers 0 .. 512 GB)
-    g_Ept.Pml4Va[0] = (g_Ept.PdptPa & EPT_PHYS_MASK) | EPT_RWX;
+    g_Ept.Pml4Va[0] = (g_Ept.PdptPa & g_Ept.MaxPhysMask) | EPT_RWX;
 
-    // Populate first 2 MB using 512 x 4KB pages so low MMIO/VGA regions match Fixed MTRRs
     for (UINT32 p = 0; p < 512; p++) {
         UINT64 gpa = (UINT64)p * PAGE_SIZE;
         UINT8 mem_type = ResolveMtrrTypeForPage(gpa, ranges, var_count, default_type, mtrr_enabled, fixed_enabled);
-        g_Ept.PtLow2MbVa[p] = (gpa & EPT_PHYS_MASK) | ((UINT64)mem_type << EPT_MEMTYPE_SHIFT) | EPT_RWX;
+        g_Ept.PtLow2MbVa[p] = (gpa & g_Ept.MaxPhysMask) | ((UINT64)mem_type << EPT_MEMTYPE_SHIFT) | EPT_RWX;
     }
 
-    // Populate 512 x 1 GB PDPT entries and 512 x 512 2 MB Large-Page PD entries
     for (UINT32 gb = 0; gb < EPT_PD_COUNT; gb++) {
         UINT64 pd_pa = g_Ept.PdPoolPa + ((UINT64)gb * PAGE_SIZE);
         UINT64* pd_va = (UINT64*)((UINT8*)g_Ept.PdPoolVa + ((UINT64)gb * PAGE_SIZE));
-        g_Ept.PdptVa[gb] = (pd_pa & EPT_PHYS_MASK) | EPT_RWX;
+        g_Ept.PdptVa[gb] = (pd_pa & g_Ept.MaxPhysMask) | EPT_RWX;
 
         for (UINT32 mb2 = 0; mb2 < 512; mb2++) {
             if (gb == 0 && mb2 == 0) {
-                pd_va[0] = (g_Ept.PtLow2MbPa & EPT_PHYS_MASK) | EPT_RWX;
+                pd_va[0] = (g_Ept.PtLow2MbPa & g_Ept.MaxPhysMask) | EPT_RWX;
                 continue;
             }
             UINT64 gpa = ((UINT64)gb << 30) | ((UINT64)mb2 << 21);
             UINT8 mem_type = ResolveMtrrTypeForPage(gpa, ranges, var_count, default_type, mtrr_enabled, fixed_enabled);
-            pd_va[mb2] = (gpa & EPT_PHYS_MASK) | ((UINT64)mem_type << EPT_MEMTYPE_SHIFT) | EPT_LARGE_PAGE | EPT_RWX;
+            pd_va[mb2] = (gpa & g_Ept.MaxPhysMask) | ((UINT64)mem_type << EPT_MEMTYPE_SHIFT) | EPT_LARGE_PAGE | EPT_RWX;
         }
     }
 
-    UINT64 mem_type_bits = (ept_cap & (1ULL << 14)) ? 6ULL : 0ULL; // WB if supported, else UC
-    g_Ept.Eptp = (g_Ept.Pml4Pa & EPT_PHYS_MASK) | (3ULL << 3) | mem_type_bits;
+    UINT64 mem_type_bits = (ept_cap & (1ULL << 14)) ? 6ULL : 0ULL;
+    g_Ept.Eptp = (g_Ept.Pml4Pa & g_Ept.MaxPhysMask) | (3ULL << 3) | mem_type_bits;
     g_Ept.Active = TRUE;
+    return TRUE;
+}
+
+static BOOLEAN MapHighMmio2MbPage(UINT64 gpa) {
+    if (!g_Ept.Active || !g_Ept.DynPoolVa) return FALSE;
+    if ((gpa & ~g_Ept.MaxPhysMask) != 0) return FALSE;
+
+    UINT64 aligned_2mb = gpa & ~0x1FFFFFULL;
+    UINT32 pml4_idx = (UINT32)((aligned_2mb >> 39) & 0x1FF);
+    UINT32 pdpt_idx = (UINT32)((aligned_2mb >> 30) & 0x1FF);
+    UINT32 pd_idx   = (UINT32)((aligned_2mb >> 21) & 0x1FF);
+
+    KIRQL old_irql;
+    KeAcquireSpinLock(&g_Ept.DynLock, &old_irql);
+
+    UINT64* pdpt_va = nullptr;
+    if (pml4_idx == 0) {
+        pdpt_va = g_Ept.PdptVa;
+    } else if ((g_Ept.Pml4Va[pml4_idx] & EPT_RWX) == 0) {
+        LONG slot = g_Ept.DynPoolNext;
+        if (slot >= EPT_DYN_POOL_PAGES) {
+            KeReleaseSpinLock(&g_Ept.DynLock, old_irql);
+            return FALSE;
+        }
+        g_Ept.DynPoolNext = slot + 1;
+        UINT64 pa = g_Ept.DynPoolPa + ((UINT64)slot * PAGE_SIZE);
+        g_Ept.Pml4Va[pml4_idx] = (pa & g_Ept.MaxPhysMask) | EPT_RWX;
+        pdpt_va = (UINT64*)((UINT8*)g_Ept.DynPoolVa + ((UINT64)slot * PAGE_SIZE));
+    } else {
+        UINT64 pdpt_pa = g_Ept.Pml4Va[pml4_idx] & g_Ept.MaxPhysMask;
+        pdpt_va = (UINT64*)((UINT8*)g_Ept.DynPoolVa + (pdpt_pa - g_Ept.DynPoolPa));
+    }
+
+    UINT64* pd_va = nullptr;
+    if (pml4_idx == 0) {
+        pd_va = (UINT64*)((UINT8*)g_Ept.PdPoolVa + ((UINT64)pdpt_idx * PAGE_SIZE));
+    } else if ((pdpt_va[pdpt_idx] & EPT_RWX) == 0) {
+        LONG slot = g_Ept.DynPoolNext;
+        if (slot >= EPT_DYN_POOL_PAGES) {
+            KeReleaseSpinLock(&g_Ept.DynLock, old_irql);
+            return FALSE;
+        }
+        g_Ept.DynPoolNext = slot + 1;
+        UINT64 pa = g_Ept.DynPoolPa + ((UINT64)slot * PAGE_SIZE);
+        pdpt_va[pdpt_idx] = (pa & g_Ept.MaxPhysMask) | EPT_RWX;
+        pd_va = (UINT64*)((UINT8*)g_Ept.DynPoolVa + ((UINT64)slot * PAGE_SIZE));
+    } else {
+        UINT64 pd_pa = pdpt_va[pdpt_idx] & g_Ept.MaxPhysMask;
+        pd_va = (UINT64*)((UINT8*)g_Ept.DynPoolVa + (pd_pa - g_Ept.DynPoolPa));
+    }
+
+    if ((pd_va[pd_idx] & EPT_RWX) != 0) {
+        KeReleaseSpinLock(&g_Ept.DynLock, old_irql);
+        INVEPT_DESCRIPTOR desc = { g_Ept.Eptp, 0 };
+        AsmInvept(1, &desc);
+        return TRUE;
+    }
+
+    // High >512GB addresses are PCIe 64-bit MMIO BARs -> Uncacheable (UC = 0)
+    pd_va[pd_idx] = (aligned_2mb & g_Ept.MaxPhysMask) | EPT_LARGE_PAGE | EPT_RWX;
+
+    KeReleaseSpinLock(&g_Ept.DynLock, old_irql);
+
+    INVEPT_DESCRIPTOR desc = { g_Ept.Eptp, 0 };
+    AsmInvept(1, &desc);
     return TRUE;
 }
 
@@ -304,7 +392,7 @@ static void SetupVmcs(VCPU_DATA* vcpu, ULONG cpu_index) {
 
     UINT32 pin_ctl = AdjustControls(0, use_true ? MSR_IA32_VMX_TRUE_PINBASED : MSR_IA32_VMX_PINBASED_CTLS);
     UINT32 proc_ctl = AdjustControls((1U << 28) | (1U << 31), use_true ? MSR_IA32_VMX_TRUE_PROCBASED : MSR_IA32_VMX_PROCBASED_CTLS);
-    UINT32 desired_proc2 = (1U << 1) | (1U << 3) | (1U << 12) | (1U << 20); // Bit 1 = Enable EPT
+    UINT32 desired_proc2 = (1U << 1) | (1U << 3) | (1U << 12) | (1U << 20);
     UINT32 proc_ctl2 = AdjustControls(desired_proc2, MSR_IA32_VMX_PROCBASED_CTLS2);
     UINT32 exit_ctl = AdjustControls((1U << 9) | (1U << 15), use_true ? MSR_IA32_VMX_TRUE_EXIT : MSR_IA32_VMX_EXIT_CTLS);
     UINT32 entry_ctl = AdjustControls(1U << 9, use_true ? MSR_IA32_VMX_TRUE_ENTRY : MSR_IA32_VMX_ENTRY_CTLS);
@@ -464,14 +552,15 @@ static BOOLEAN VirtualizeCurrentCpu(VCPU_DATA* vcpu, ULONG cpu_index) {
     }
 
     SetupVmcs(vcpu, cpu_index);
+
+    INVEPT_DESCRIPTOR desc = { g_Ept.Eptp, 0 };
+    AsmInvept(1, &desc);
+
     if (!AsmVmxLaunch()) {
         __vmx_off();
         KeLowerIrql(old_irql);
         return FALSE;
     }
-
-    INVEPT_DESCRIPTOR desc = { g_Ept.Eptp, 0 };
-    AsmInvept(1, &desc);
 
     vcpu->Virtualized = TRUE;
     KeLowerIrql(old_irql);
@@ -721,9 +810,12 @@ extern "C" BOOLEAN VmExitDispatch(GUEST_REGS* regs) {
         return TRUE;
     }
 
-    if (reason == 48) { // EPT Violation
+    if (reason == 48) { // EPT Violation -> dynamically map >512GB PCIe BAR and retry instruction!
         InterlockedIncrement64(&g_EptViolations);
         UINT64 gpa = VmxRead(GUEST_PHYSICAL_ADDRESS);
+        if (MapHighMmio2MbPage(gpa)) {
+            return TRUE; // Retry faulting guest instruction seamlessly
+        }
         if (InterlockedCompareExchange64(&g_Telemetry.UnexpectedReason, 48, -1) == -1) {
             g_Telemetry.UnexpectedQual = gpa;
             g_Telemetry.UnexpectedRip = rip;

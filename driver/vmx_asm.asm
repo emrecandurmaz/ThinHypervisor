@@ -238,13 +238,13 @@ skip_cr3_restore:
     shr rdx, 32
     wrmsr
 
-    mov rax, [rsp + 80h]
-    mov rdx, [rsp + 88h]
-    mov rcx, [rsp + 20h]
+    mov rax, [rsp + 80h]    ; rax = GUEST_RFLAGS
+    mov rdx, [rsp + 88h]    ; rdx = target_rip
+    mov rcx, [rsp + 20h]    ; rcx = GUEST_RSP
     sub rcx, 10h
-    mov [rcx + 8], rax
-    mov [rcx], rdx
-    mov [rsp + 20h], rcx
+    mov [rcx], rax          ; [GUEST_RSP - 16] = GUEST_RFLAGS (popped first by popfq)
+    mov [rcx + 8], rdx      ; [GUEST_RSP - 8]  = target_rip   (popped second by ret)
+    mov [rsp + 20h], rcx    ; saved_rsp = GUEST_RSP - 16
 
     pop rax
     pop rcx
