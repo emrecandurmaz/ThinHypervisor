@@ -7,6 +7,7 @@
 #define HV_VMCALL_DEVIRTUALIZE          0x13371338
 #define HV_AUTH_MAGIC                   0xCAFEBABE
 #define HOST_STACK_SIZE                 0x6000
+#define VCPU_PRIV_EPT_PAGES             16
 
 #define MSR_IA32_FEATURE_CONTROL        0x0000003A
 #define MSR_IA32_MTRRCAP                0x000000FE
@@ -176,6 +177,14 @@ typedef struct _VCPU_DATA {
     PVOID XssBitmapVa;
     UINT64 XssBitmapPa;
     PVOID HostStackVa;
+    UINT64* EptPml4Va;
+    UINT64 EptPml4Pa;
+    UINT64* EptPdptVa;
+    UINT64 EptPdptPa;
+    UINT64* EptPrivPoolVa;
+    UINT64 EptPrivPoolPa;
+    UINT32 EptPrivNext;
+    UINT64 VcpuEptp;
     UINT64* PendingRestorePte;
     UINT64 PendingRestoreVal;
     BOOLEAN Virtualized;
