@@ -7,7 +7,6 @@
 #define HV_VMCALL_DEVIRTUALIZE          0x13371338
 #define HV_AUTH_MAGIC                   0xCAFEBABE
 #define HOST_STACK_SIZE                 0x6000
-#define VCPU_PRIV_EPT_PAGES             16
 
 #define MSR_IA32_FEATURE_CONTROL        0x0000003A
 #define MSR_IA32_MTRRCAP                0x000000FE
@@ -57,7 +56,6 @@ enum VMCS_FIELDS {
     HOST_GS_SELECTOR                = 0x0C0A,
     HOST_TR_SELECTOR                = 0x0C0C,
     MSR_BITMAP                      = 0x2004,
-    TSC_OFFSET                      = 0x2010,
     EPT_POINTER                     = 0x201A,
     XSS_EXITING_BITMAP              = 0x202C,
     GUEST_PHYSICAL_ADDRESS          = 0x2400,
@@ -177,16 +175,6 @@ typedef struct _VCPU_DATA {
     PVOID XssBitmapVa;
     UINT64 XssBitmapPa;
     PVOID HostStackVa;
-    UINT64* EptPml4Va;
-    UINT64 EptPml4Pa;
-    UINT64* EptPdptVa;
-    UINT64 EptPdptPa;
-    UINT64* EptPrivPoolVa;
-    UINT64 EptPrivPoolPa;
-    UINT32 EptPrivNext;
-    UINT64 VcpuEptp;
-    UINT64* PendingRestorePte;
-    UINT64 PendingRestoreVal;
     BOOLEAN Virtualized;
 } VCPU_DATA;
 

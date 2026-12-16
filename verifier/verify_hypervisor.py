@@ -1,5 +1,4 @@
 import ctypes
-import statistics
 import struct
 import sys
 import time
@@ -7,20 +6,20 @@ import time
 GENERIC_READ = 0x80000000
 OPEN_EXISTING = 3
 IOCTL_THINHV_TELEMETRY = (0x22 << 16) | (0 << 14) | (0x800 << 2) | 0
-IOCTL_THINHV_SELF_READ_TEST = (0x22 << 16) | (0 << 14) | (0x801 << 2) | 0
+IOCTL_THINHV_STEALTH_TEST = (0x22 << 16) | (0 << 14) | (0x801 << 2) | 0
 HV_AUTH_MAGIC = 0xCAFEBABE
 
 def read_ioctl_telemetry(k32):
     h = k32.CreateFileW("\\\\.\\ThinHypervisor", GENERIC_READ, 3, None, OPEN_EXISTING, 0, None)
     if h in (-1, 0, 0xFFFFFFFFFFFFFFFF):
         return None
-    buf = ctypes.create_string_buffer(80)
+    buf = ctypes.create_string_buffer(72)
     returned = ctypes.c_uint32(0)
-    ok = k32.DeviceIoControl(h, IOCTL_THINHV_TELEMETRY, None, 0, buf, 80, ctypes.byref(returned), None)
+    ok = k32.DeviceIoControl(h, IOCTL_THINHV_TELEMETRY, None, 0, buf, 72, ctypes.byref(returned), None)
     k32.CloseHandle(h)
-    if not ok or returned.value < 80:
+    if not ok or returned.value < 72:
         return None
-    vals = struct.unpack("<qqqQQQIIIIIIII", buf.raw[:80])
+    vals = struct.unpack("<qqqQQQIIIIII", buf.raw[:72])
     return {
         "exits": vals[0],
         "ept_violations": vals[1],
@@ -33,22 +32,19 @@ def read_ioctl_telemetry(k32):
         "total_cpus": vals[8],
         "vmr_err": vals[9],
         "cloaked_pages": vals[10],
-        "cloak_blocks": vals[11],
-        "tsc_comp": vals[12],
-        "stealth_flags": vals[13],
     }
 
-def run_self_read_test(k32):
+def run_stealth_probe(k32):
     h = k32.CreateFileW("\\\\.\\ThinHypervisor", GENERIC_READ, 3, None, OPEN_EXISTING, 0, None)
     if h in (-1, 0, 0xFFFFFFFFFFFFFFFF):
         return None
-    buf = ctypes.create_string_buffer(8)
+    buf = ctypes.create_string_buffer(16)
     returned = ctypes.c_uint32(0)
-    ok = k32.DeviceIoControl(h, IOCTL_THINHV_SELF_READ_TEST, None, 0, buf, 8, ctypes.byref(returned), None)
+    ok = k32.DeviceIoControl(h, IOCTL_THINHV_STEALTH_TEST, None, 0, buf, 16, ctypes.byref(returned), None)
     k32.CloseHandle(h)
-    if not ok or returned.value < 8:
+    if not ok or returned.value < 16:
         return None
-    return struct.unpack("<Q", buf.raw[:8])[0]
+    return struct.unpack("<QQ", buf.raw[:16])
 
 def query_hv(seconds=10):
     k32 = ctypes.windll.kernel32
@@ -62,51 +58,26 @@ def query_hv(seconds=10):
     k32.DeviceIoControl.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
     k32.CloseHandle.argtypes = [ctypes.c_void_p]
 
-    # void cpuid_fn(uint32_t leaf, uint32_t subleaf, uint32_t* out4)
-    # RCX=leaf, RDX=subleaf, R8=out4
     cpuid_code = (
-        b"\x53"                      # push rbx
-        b"\x89\xC8"                  # mov eax, ecx
-        b"\x89\xD1"                  # mov ecx, edx
-        b"\x0F\xA2"                  # cpuid
-        b"\x41\x89\x00"              # mov [r8], eax
-        b"\x41\x89\x58\x04"          # mov [r8+4], ebx
-        b"\x41\x89\x48\x08"          # mov [r8+8], ecx
-        b"\x41\x89\x50\x0C"          # mov [r8+12], edx
-        b"\x5B\xC3"                  # pop rbx; ret
+        b"\x53"
+        b"\x89\xC8"
+        b"\x89\xD1"
+        b"\x0F\xA2"
+        b"\x41\x89\x00"
+        b"\x41\x89\x58\x04"
+        b"\x41\x89\x48\x08"
+        b"\x41\x89\x50\x0C"
+        b"\x5B\xC3"
     )
-    # uint64_t rdtsc_cpuid_delta(void)
-    tsc_code = (
-        b"\x53"                      # push rbx
-        b"\x0F\x31"                  # rdtsc
-        b"\x48\xC1\xE2\x20"          # shl rdx, 32
-        b"\x48\x09\xD0"              # or rax, rdx
-        b"\x49\x89\xC1"              # mov r9, rax
-        b"\x31\xC0"                  # xor eax, eax
-        b"\x31\xC9"                  # xor ecx, ecx
-        b"\x0F\xA2"                  # cpuid
-        b"\x0F\x31"                  # rdtsc
-        b"\x48\xC1\xE2\x20"          # shl rdx, 32
-        b"\x48\x09\xD0"              # or rax, rdx
-        b"\x4C\x29\xC8"              # sub rax, r9
-        b"\x5B\xC3"                  # pop rbx; ret
-    )
-
     mem = k32.VirtualAlloc(None, 4096, 0x3000, 0x40)
     ctypes.memmove(mem, cpuid_code, len(cpuid_code))
-    ctypes.memmove(mem + 64, tsc_code, len(tsc_code))
-
     cpuid_fn = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32))(mem)
-    tsc_fn = ctypes.CFUNCTYPE(ctypes.c_uint64)(mem + 64)
 
     tel0 = read_ioctl_telemetry(k32)
     cpu_count = tel0["total_cpus"] if tel0 else 1
 
     if tel0:
-        cloaked_read = run_self_read_test(k32)
-        samples = [tsc_fn() for _ in range(100)]
-        med_cycles = int(statistics.median(samples))
-
+        probe = run_stealth_probe(k32)
         unauth_buf = (ctypes.c_uint32 * 4)()
         cpuid_fn(0x13371337, 0, unauth_buf)
         unauth_sig = struct.pack("<III", unauth_buf[1], unauth_buf[2], unauth_buf[3])
@@ -115,11 +86,11 @@ def query_hv(seconds=10):
         cpuid_fn(1, 0, leaf1_buf)
         hv_bit = (leaf1_buf[2] >> 31) & 1
 
-        tel_after = read_ioctl_telemetry(k32)
+        vmxon_read = probe[0] if probe else 0xDEAD
+        vmxe_bit = ((probe[1] >> 13) & 1) if probe else 1
         print(
-            f"[Stealth] HV_Bit={hv_bit} | YetkisizCPUID={'Gizli' if unauth_sig != b'ThinHV-Ring1' else 'ACIK'} | "
-            f"CPUID_Cycles={med_cycles} | EPT_Cloak(.text)={tel_after['cloaked_pages']}p "
-            f"(Okunan=0x{cloaked_read:016X}, Engellenen={tel_after['cloak_blocks']})",
+            f"[Stealth] HV_Bit={hv_bit} | CR4_VMXE={vmxe_bit} | YetkisizCPUID={'Gizli' if unauth_sig != b'ThinHV-Ring1' else 'ACIK'} | "
+            f"EPT_Cloak={tel0['cloaked_pages']}p (VMXON_Okunan=0x{vmxon_read:016X})",
             flush=True
         )
 
